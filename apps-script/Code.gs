@@ -410,18 +410,59 @@ function docCongBo_(file) {
   catch (err) { return { exams: {} }; }
 }
 
+function khoaDotCongBo_(exam) {
+  return String(exam || "").normalize("NFC").replace(/\s+/g, " ").trim().toLowerCase();
+}
+
+// Drive can contain several files with the same name. Keep the newest snapshot
+// of each exam, rather than relying on the unspecified order of its iterator.
+function gopBanCongBo_(files) {
+  var latest = Object.create(null);
+  files.forEach(function (file) {
+    var data = docCongBo_(file), fileTime = file.getLastUpdated().getTime();
+    Object.keys(data.exams || {}).forEach(function (exam) {
+      var entry = data.exams[exam];
+      if (!entry || !Array.isArray(entry.records)) return;
+      var key = khoaDotCongBo_(exam), time = Date.parse(entry.at) || fileTime;
+      var old = latest[key];
+      if (!old || time > old.time || (time === old.time && fileTime > old.fileTime)) {
+        latest[key] = { exam: exam, entry: entry, time: time, fileTime: fileTime };
+      }
+    });
+  });
+  var exams = Object.create(null);
+  Object.keys(latest).forEach(function (key) {
+    var item = latest[key];
+    exams[item.exam] = Object.assign({}, item.entry, { at: new Date(item.time).toISOString() });
+  });
+  return { exams: exams };
+}
+
+function tepCongBo_(root, name) {
+  var it = root.getFilesByName(name), files = [];
+  while (it.hasNext()) files.push(it.next());
+  return files;
+}
+
 function ghiCongBo_(user, mutate) {
   var lock = LockService.getScriptLock();
   lock.waitLock(20000);
   try {
     var root = goc_();
     var name = tenCongBo_(user);
-    var file = timFile_(root, name);
-    var data = docCongBo_(file);
-    if (!data.exams) data.exams = {};
+    var files = tepCongBo_(root, name);
+    var data = gopBanCongBo_(files);
     mutate(data);
     var text = JSON.stringify(data);
-    if (file) file.setContent(text); else root.createFile(name, text, "application/json");
+    if (!files.length) files.push(root.createFile(name, text, "application/json"));
+    else files.forEach(function (file) { file.setContent(text); });
+    // Read back every copy before reporting success. Unpublishing also updates
+    // every copy, so an older duplicate cannot reappear in student lookup.
+    files.forEach(function (file) {
+      if (file.getBlob().getDataAsString("UTF-8") !== text) {
+        throw new Error("Chưa xác minh được dữ liệu công bố đã lưu. Hãy công bố lại.");
+      }
+    });
   } finally {
     lock.releaseLock();
   }
@@ -487,13 +528,23 @@ function congBoDiem_(req) {
       })
     };
   }).filter(function (r) { return r.name && isFinite(r.score); });
+  var at, revision = Utilities.getUuid(), oldImages = [];
   ghiCongBo_(user, function (data) {
-    if (data.exams[exam]) xoaAnhCongBo_(data.exams[exam].records.filter(function (o) {
+    at = new Date().toISOString();
+    Object.keys(data.exams).forEach(function (oldExam) {
+      if (khoaDotCongBo_(oldExam) !== khoaDotCongBo_(exam)) return;
+      oldImages = oldImages.concat(data.exams[oldExam].records);
+      delete data.exams[oldExam];
+    });
+    data.exams[exam] = { at: at, revision: revision, teacher: user.hoTen, records: records };
+  });
+  // Only remove the previous images after the new scores have been saved.
+  try {
+    xoaAnhCongBo_(oldImages.filter(function (o) {
       return !records.some(function (r) { return r.img && r.img === o.img; });
     }));
-    data.exams[exam] = { at: new Date().toISOString(), teacher: user.hoTen, records: records };
-  });
-  return { ok: true, count: records.length };
+  } catch (err) { console.warn("Không dọn được ảnh công bố cũ: " + err.message); }
+  return { ok: true, count: records.length, at: at, revision: revision, verified: true };
 }
 
 function goCongBo_(req) {
@@ -502,8 +553,11 @@ function goCongBo_(req) {
   var exam = String(req.exam || "").trim();
   var cu = [];
   ghiCongBo_(user, function (data) {
-    if (data.exams[exam]) cu = data.exams[exam].records;
-    delete data.exams[exam];
+    Object.keys(data.exams).forEach(function (oldExam) {
+      if (khoaDotCongBo_(oldExam) !== khoaDotCongBo_(exam)) return;
+      cu = cu.concat(data.exams[oldExam].records);
+      delete data.exams[oldExam];
+    });
   });
   xoaAnhCongBo_(cu);
   return { ok: true };
@@ -512,7 +566,7 @@ function goCongBo_(req) {
 function dsCongBo_(req) {
   var user = nguoiDung_(req.token);
   if (!user) return { ok: false, error: "Phiên đăng nhập đã hết hạn, hãy đăng nhập lại.", expired: true };
-  var data = docCongBo_(timFile_(goc_(), tenCongBo_(user)));
+  var root = goc_(), data = gopBanCongBo_(tepCongBo_(root, tenCongBo_(user)));
   return { ok: true, exams: Object.keys(data.exams || {}).map(function (k) {
     var classes = {};
     data.exams[k].records.forEach(function (r) {
@@ -534,21 +588,27 @@ function traCuuDiem_(req) {
   if (q.length < 5 || tokens.length < 2) return { ok: false, error: "Hãy nhập họ và tên đầy đủ (ít nhất 2 từ) và lớp." };
   var lop = chuanTen_(req.lop).replace(/ /g, "");
   if (!lop) return { ok: false, error: "Hãy nhập lớp của em." };
-  var found = [];
+  var found = [], groups = Object.create(null);
   var files = goc_().getFiles();
-  while (files.hasNext() && found.length < 15) {
+  while (files.hasNext()) {
     var file = files.next();
-    if (file.getName().indexOf("congbo-") !== 0) continue;
-    var data = docCongBo_(file);
+    var name = file.getName();
+    if (!/^congbo-.*\.json$/.test(name)) continue;
+    if (!groups[name]) groups[name] = [];
+    groups[name].push(file);
+  }
+  Object.keys(groups).forEach(function (name) {
+    var data = gopBanCongBo_(groups[name]);
     Object.keys(data.exams || {}).forEach(function (exam) {
       data.exams[exam].records.forEach(function (r) {
         var n = " " + chuanTen_(r.name) + " ";
-        if (found.length < 15 && (chuanTen_(r.className).replace(/ /g, "") === lop || chuanTen_(r.electiveClass).replace(/ /g, "") === lop) && tokens.every(function (t) { return n.indexOf(" " + t) >= 0; })) {
+        if ((chuanTen_(r.className).replace(/ /g, "") === lop || chuanTen_(r.electiveClass).replace(/ /g, "") === lop) && tokens.every(function (t) { return n.indexOf(" " + t) >= 0; })) {
           found.push({ exam: exam, at: data.exams[exam].at, teacher: data.exams[exam].teacher, name: r.name,
             className: r.className, electiveClass: r.electiveClass || "", sbd: r.sbd, code: r.code, img: r.img || "", score: r.score, correct: r.correct, total: r.total, detail: r.detail });
         }
       });
     });
-  }
-  return { ok: true, results: found };
+  });
+  found.sort(function (a, b) { return Date.parse(b.at) - Date.parse(a.at); });
+  return { ok: true, results: found.slice(0, 15) };
 }
