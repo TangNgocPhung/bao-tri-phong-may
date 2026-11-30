@@ -1,0 +1,180 @@
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
+const { execFileSync } = require('node:child_process');
+const test = require('node:test');
+
+const root = path.resolve(__dirname, '..');
+const baseHtml = fs.readFileSync(path.join(root, 'Cham_trac_nghiem.html'), 'utf8');
+const wrapperHtml = fs.readFileSync(path.join(root, 'Cham_trac_nghiem_nhandang.html'), 'utf8');
+const horizontalTemplate = JSON.parse(fs.readFileSync(path.join(root, 'templates/phieu-horizontal-black.json'), 'utf8'));
+
+function extractModuleSource(html) {
+  return html.match(/<script type="module">([\s\S]*?)<\/script>/)[1];
+}
+
+function buildWrappedSource() {
+  const baseSource = extractModuleSource(baseHtml);
+  const patternLiteral = wrapperHtml.match(/const pattern=(\/[\s\S]*?\/);/)[1];
+  const replacement = wrapperHtml.match(/source\.replace\(pattern,`([\s\S]*?)`\);/)[1];
+  const pattern = vm.runInNewContext(patternLiteral);
+  assert.ok(pattern.test(baseSource), 'wrapper regex must match pixelDarkness in Cham_trac_nghiem.html');
+  return baseSource.replace(pattern, replacement);
+}
+
+function loadRecognitionContext(moduleSource) {
+  const recognition = moduleSource.slice(0, moduleSource.indexOf('function parseAnswerSheets'));
+  const context = vm.createContext({ Math, Array, Set, Number, String, Error, Int32Array, Uint8Array, Object });
+  vm.runInContext(recognition, context);
+  return context;
+}
+
+function makeImage(width, height, bg = [250, 250, 250]) {
+  const data = new Uint8ClampedArray(width * height * 4);
+  for (let i = 0; i < width * height; i++) {
+    data[i * 4] = bg[0];
+    data[i * 4 + 1] = bg[1];
+    data[i * 4 + 2] = bg[2];
+    data[i * 4 + 3] = 255;
+  }
+  return { width, height, data };
+}
+
+function setPixel(img, x, y, rgb) {
+  const px = Math.round(x), py = Math.round(y);
+  if (px < 0 || py < 0 || px >= img.width || py >= img.height) return;
+  const i = (py * img.width + px) * 4;
+  img.data[i] = rgb[0];
+  img.data[i + 1] = rgb[1];
+  img.data[i + 2] = rgb[2];
+}
+
+function drawRing(img, cx, cy, rInner, rOuter, rgb) {
+  const bound = Math.ceil(rOuter + 1);
+  for (let dy = -bound; dy <= bound; dy++) {
+    for (let dx = -bound; dx <= bound; dx++) {
+      const d = Math.hypot(dx, dy);
+      if (d >= rInner && d <= rOuter) setPixel(img, cx + dx, cy + dy, rgb);
+    }
+  }
+}
+
+function drawDisc(img, cx, cy, radius, rgb) {
+  drawRing(img, cx, cy, 0, radius, rgb);
+}
+
+function drawRect(img, x0, y0, x1, y1, rgb) {
+  for (let y = Math.floor(y0); y <= Math.ceil(y1); y++) {
+    for (let x = Math.floor(x0); x <= Math.ceil(x1); x++) {
+      setPixel(img, x, y, rgb);
+    }
+  }
+}
+
+test('wrapper page patches pixelDarkness cleanly with valid syntax and preserves registration functions', () => {
+  const wrapped = buildWrappedSource();
+  execFileSync(process.execPath, ['--check', '--input-type=module'], { input: wrapped });
+  for (const fn of ['function detectMarkers', 'function pageMap', 'function alignGrid', 'function classify', 'function recognize']) {
+    assert.ok(wrapped.includes(fn), `wrapped script must retain ${fn}`);
+  }
+});
+
+for (const [label, source] of [
+  ['Cham_trac_nghiem.html', extractModuleSource(baseHtml)],
+  ['Cham_trac_nghiem_nhandang.html', buildWrappedSource()],
+]) {
+  test(`${label}: empty bubble with thick black border and tight gridlines scores near zero`, () => {
+    const ctx = loadRecognitionContext(source);
+    const img = makeImage(100, 100, [252, 252, 252]);
+    // Thick black circle ring at radius 8..10 (overlapping outer sampling ring 1.32*6.5..1.7*6.5 = 8.6..11.0)
+    drawRing(img, 50, 50, 7.6, 10.2, [35, 35, 35]);
+    // Tight vertical gridlines like SBD / Code columns on Form Horizontal Black
+    drawRect(img, 41, 35, 42, 65, [40, 40, 40]);
+    drawRect(img, 58, 35, 59, 65, [40, 40, 40]);
+    const score = ctx.pixelDarkness(img, (x, y) => ({ x, y }), 50, 50, 6.5);
+    assert.ok(score < 0.05, `expected empty bubble score < 0.05, got ${score}`);
+  });
+
+  test(`${label}: pencil and colored pen fills are detected accurately even with dark borders`, () => {
+    const ctx = loadRecognitionContext(source);
+    const inks = [
+      ['medium pencil', [130, 130, 130]],
+      ['dark pencil', [75, 75, 75]],
+      ['blue ballpoint', [60, 100, 205]],
+      ['light blue pen', [150, 205, 242]],
+      ['red pen', [225, 85, 90]],
+      ['bright green pen', [115, 210, 125]],
+    ];
+    for (const [name, rgb] of inks) {
+      const img = makeImage(100, 100, [250, 250, 250]);
+      drawRing(img, 50, 50, 7.6, 10.2, [35, 35, 35]);
+      drawRect(img, 41, 35, 42, 65, [40, 40, 40]);
+      drawRect(img, 58, 35, 59, 65, [40, 40, 40]);
+      drawDisc(img, 50, 50, 6.2, rgb);
+      const score = ctx.pixelDarkness(img, (x, y) => ({ x, y }), 50, 50, 6.5);
+      assert.ok(score >= 0.3, `expected ${name} score >= 0.3, got ${score}`);
+    }
+  });
+
+  test(`${label}: full Form Horizontal Black recognition reads SBD, code and answers without false multiple marks`, () => {
+    const ctx = loadRecognitionContext(source);
+    const tpl = JSON.parse(JSON.stringify(horizontalTemplate));
+    delete tpl.imageData;
+    const img = makeImage(tpl.width, tpl.height, [252, 252, 252]);
+
+    const expectedSbd = '101506';
+    const expectedCode = '109';
+    const expectedAnswers = {
+      1: 'A', 2: 'C', 3: 'D', 4: 'C', 5: 'B',
+      6: 'C', 7: 'B', 8: 'B', 9: 'A', 10: 'C',
+      11: 'A', 12: 'C', 13: 'B', 14: 'A', 15: 'B',
+      16: 'B', 17: 'A', 18: 'D', 19: 'D', 20: 'C',
+    };
+
+    // Draw dark bubble outlines, tight SBD/code gridlines, and student marks (pencil + blue pen mix)
+    for (const g of tpl.grids) {
+      const isCodeGrid = g.kind !== 'answers';
+      const stepX = g.columns > 1 ? (g.x2 - g.x1) / (g.columns - 1) : 18;
+      const stepY = g.rows > 1 ? (g.y2 - g.y1) / (g.rows - 1) : 25;
+      if (isCodeGrid) {
+        for (let c = 0; c <= g.columns; c++) {
+          const x = g.x1 - stepX / 2 + c * stepX;
+          drawRect(img, x, g.y1 - stepY / 2, x + 1, g.y2 + stepY / 2, [40, 40, 40]);
+        }
+        for (let r = 0; r <= g.rows; r++) {
+          const y = g.y1 - stepY / 2 + r * stepY;
+          drawRect(img, g.x1 - stepX / 2, y, g.x2 + stepX / 2, y + 1, [40, 40, 40]);
+        }
+      }
+      for (const p of ctx.gridPoints(g)) {
+        drawRing(img, p.x, p.y, isCodeGrid ? 7.0 : 8.0, isCodeGrid ? 8.6 : 9.8, [30, 30, 30]);
+        const filled = g.kind === 'answers'
+          ? expectedAnswers[g.keys[p.r]] === g.options[p.c]
+          : (g.kind === 'studentId' ? expectedSbd : expectedCode)[p.c] === String(p.r);
+        if (filled) {
+          const ink = (p.r + p.c) % 3 === 0 ? [70, 115, 215] : [115, 115, 115];
+          drawDisc(img, p.x, p.y, 6.2, ink);
+        }
+      }
+    }
+
+    const corners = [
+      { x: 0, y: 0 },
+      { x: tpl.width - 1, y: 0 },
+      { x: tpl.width - 1, y: tpl.height - 1 },
+      { x: 0, y: tpl.height - 1 },
+    ];
+    const result = ctx.recognize(img, tpl, corners, 0.24, null);
+    assert.equal(result.studentId, expectedSbd);
+    assert.equal(result.code, expectedCode);
+    for (const [q, ans] of Object.entries(expectedAnswers)) {
+      assert.equal(result.answers[q].value, ans, `Q${q} mismatch`);
+      assert.equal(result.answers[q].status, 'ok', `Q${q} status should be ok`);
+    }
+    for (let q = 21; q <= 40; q++) {
+      assert.equal(result.answers[String(q)].status, 'blank', `unanswered Q${q} should be blank`);
+    }
+    assert.equal(result.issues.filter(i => i.status === 'multiple').length, 0);
+  });
+}

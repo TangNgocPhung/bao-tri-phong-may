@@ -22,28 +22,34 @@
     const pattern=/function pixelDarkness\(image,map,x,y,radius\)\{[\s\S]*?(?=\/\/ Auto-registration|function detectMarkers\(|function classify\(scores,options,threshold=\.24\)\{)/;
     if(!pattern.test(source)) throw new Error('Không tìm thấy hàm nhận dạng để cập nhật.');
     moduleScript.textContent=source.replace(pattern,`function pixelDarkness(image,map,x,y,radius){
- let inner=0,outer=0,ni=0,no=0;
- let innerR=0,innerG=0,innerB=0,outerR=0,outerG=0,outerB=0;
- for(let dy=-1.7;dy<=1.7;dy+=.22)
-  for(let dx=-1.7;dx<=1.7;dx+=.22){
+ let inL=0,inR=0,inG=0,inB=0,ni=0;
+ const outer=[];
+ for(let dy=-1.8;dy<=1.8;dy+=.22)
+  for(let dx=-1.8;dx<=1.8;dx+=.22){
    const d=Math.hypot(dx,dy);
-   if(d>.58&&d<1.32||d>1.7)continue;
+   if(d>.58&&d<1.32||d>1.8)continue;
    const p=map(x+dx*radius,y+dy*radius);
    const px=Math.round(p.x),py=Math.round(p.y);
    if(px<0||py<0||px>=image.width||py>=image.height)continue;
    const i=(py*image.width+px)*4;
    const r=image.data[i],g=image.data[i+1],b=image.data[i+2];
    const lum=.2126*r+.7152*g+.0722*b;
-   if(d<.58){inner+=lum;innerR+=r;innerG+=g;innerB+=b;ni++;}
-   else{outer+=lum;outerR+=r;outerG+=g;outerB+=b;no++;}
+   if(d<=.58){inL+=lum;inR+=r;inG+=g;inB+=b;ni++;}
+   else outer.push([lum,r,g,b]);
   }
- if(!ni||!no)return 0;
- const bg=outer/no;
- const darkness=Math.max(0,Math.min(1,(bg-inner/ni)/Math.max(bg,60)));
- const dr=outerR/no-innerR/ni,dg=outerG/no-innerG/ni,db=outerB/no-innerB/ni;
- const colorDifference=Math.sqrt((dr*dr+dg*dg+db*db)/3);
- const colorScore=Math.max(0,Math.min(1,colorDifference/55));
- return Math.max(darkness,colorScore);
+ if(!ni||!outer.length)return 0;
+ outer.sort((a,b)=>a[0]-b[0]);
+ const lo=Math.floor(outer.length*.75),hi=Math.max(lo+1,Math.floor(outer.length*.95));
+ let bg=0,bgR=0,bgG=0,bgB=0;
+ for(let k=lo;k<hi;k++){bg+=outer[k][0];bgR+=outer[k][1];bgG+=outer[k][2];bgB+=outer[k][3];}
+ const no=hi-lo;
+ bg/=no;bgR/=no;bgG/=no;bgB/=no;
+ inL/=ni;inR/=ni;inG/=ni;inB/=ni;
+ const darkness=Math.max(0,Math.min(1,(bg-inL)/Math.max(bg,60)));
+ const dR=Math.max(0,bgR-inR)/Math.max(bgR,60);
+ const dG=Math.max(0,bgG-inG)/Math.max(bgG,60);
+ const dB=Math.max(0,bgB-inB)/Math.max(bgB,60);
+ return Math.min(1,Math.max(darkness,dR,dG,dB));
 }
 `);
     const base=doc.createElement('base');
