@@ -178,3 +178,28 @@ for (const [label, source] of [
     assert.equal(result.issues.filter(i => i.status === 'multiple').length, 0);
   });
 }
+
+test('recognize reports per-grid offsets and the review overlay applies them', () => {
+  const source = extractModuleSource(baseHtml);
+  const ctx = loadRecognitionContext(source);
+  const tpl = ctx.defaultTemplate();
+  tpl.radius = 7; // same bubble size as the printed TNTL sheet
+  const img = makeImage(tpl.width, tpl.height, [250, 250, 250]);
+  const shiftX = 3, shiftY = 5;
+  for (const g of tpl.grids.filter(g => g.id === 'part1')) {
+    for (const p of ctx.gridPoints(g)) {
+      drawRing(img, p.x + shiftX, p.y + shiftY, 8.0, 9.8, [30, 30, 30]);
+      if (p.c === p.r % 4) drawDisc(img, p.x + shiftX, p.y + shiftY, 6.2, [90, 90, 90]);
+    }
+  }
+  const corners = [
+    { x: 0, y: 0 }, { x: tpl.width - 1, y: 0 },
+    { x: tpl.width - 1, y: tpl.height - 1 }, { x: 0, y: tpl.height - 1 },
+  ];
+  const result = ctx.recognize(img, tpl, corners, 0.24, null);
+  const o = result.offsets.part1;
+  assert.ok(o, 'recognize must report the offset used for each grid');
+  assert.ok(Math.abs(o.dx - shiftX) <= 1 && Math.abs(o.dy - shiftY) <= 1, `offset ${o.dx},${o.dy} should track the printed shift ${shiftX},${shiftY}`);
+  // paintOverlay must draw where recognize read, i.e. grid point + offset.
+  assert.match(baseHtml, /const off=p\.offsets\?\.\[g\.id\]\|\|\{dx:0,dy:0\};for\(const pt of gridPoints\(g\)\)\{const raw=map\(pt\.x\+off\.dx,pt\.y\+off\.dy\)/);
+});
