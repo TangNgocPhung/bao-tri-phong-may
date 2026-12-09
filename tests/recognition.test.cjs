@@ -203,3 +203,23 @@ test('recognize reports per-grid offsets and the review overlay applies them', (
   // paintOverlay must draw where recognize read, i.e. grid point + offset.
   assert.match(baseHtml, /const off=p\.offsets\?\.\[g\.id\]\|\|\{dx:0,dy:0\};for\(const pt of gridPoints\(g\)\)\{const raw=map\(pt\.x\+off\.dx,pt\.y\+off\.dy\)/);
 });
+
+test('a missing printed square is not replaced by the neighbouring square 35 units below it', () => {
+  const ctx = loadRecognitionContext(extractModuleSource(baseHtml));
+  const markers = vm.runInContext('BUILTIN_MARKERS', ctx);
+  const squares = vm.runInContext('BUILTIN_SQUARES', ctx);
+  const img = makeImage(1000, 1414, [250, 250, 250]);
+  const block = (cx, cy, half) => drawRect(img, cx - half, cy - half, cx + half, cy + half, [30, 30, 30]);
+  for (const [x, y] of markers) block(x, y, 12);
+  const missing = squares.find(([x, y]) => x === 294 && y === 751);
+  assert.ok(missing, 'the layout lists a square at 294,751');
+  for (const [x, y] of squares) if (x !== 294 || y !== 751) block(x, y, 7);
+  const canvas = { width: img.width, height: img.height, getContext: () => ({ getImageData: () => img }) };
+  const found = ctx.detectMarkers(canvas, markers);
+  assert.ok(found && found.length > 10, 'markers must be detected');
+  assert.equal(found.some(e => e.rx === 294 && e.ry === 751), false, 'the undetectable square must stay unmatched');
+  const below = found.find(e => e.rx === 294 && e.ry === 786);
+  assert.ok(below, 'the square below keeps its own match');
+  assert.ok(Math.hypot(below.x - 294, below.y - 786) < 2, 'and it is matched to itself');
+  for (const e of found.slice(4)) assert.ok(Math.hypot(e.x - e.rx, e.y - e.ry) < 2, `square ${e.rx},${e.ry} matched to the wrong blob`);
+});
