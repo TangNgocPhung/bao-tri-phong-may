@@ -109,6 +109,13 @@ function doPost(e) {
       case "ws_save": out = luuPhienCham_(req); break;
       case "ws_image_put": out = luuAnhCham_(req); break;
       case "ws_image_get": out = docAnhCham_(req); break;
+      case "ws_dot_list": out = dsDot_(req); break;
+      case "ws_dot_save": out = luuDot_(req); break;
+      case "ws_dot_load": out = taiDot_(req); break;
+      case "ws_dot_image": out = luuAnhDot_(req); break;
+      case "ws_dot_image_get": out = docAnhDot_(req); break;
+      case "ws_dot_rename": out = doiTenDot_(req); break;
+      case "ws_dot_delete": out = xoaDot_(req); break;
       case "ws_pub_img": out = luuAnhCongBo_(req); break;
       case "ws_publish": out = congBoDiem_(req); break;
       case "ws_unpublish": out = goCongBo_(req); break;
@@ -308,7 +315,7 @@ function xoaLoi_(req) {
 // ===== Lưu phiên chấm trắc nghiệm theo từng tài khoản (Google Drive) =====
 // Mỗi giáo viên có một thư mục riêng: ws.json (đáp án, danh sách lớp, kết quả) và ảnh bài làm *.jpg.
 
-function thuMucCham_(user) {
+function thuMucGocCham_() {
   var props = PropertiesService.getScriptProperties();
   var rootId = props.getProperty("THU_MUC_CHAM_BAI");
   var root;
@@ -317,6 +324,11 @@ function thuMucCham_(user) {
     root = DriveApp.createFolder("Dữ liệu chấm trắc nghiệm - " + SpreadsheetApp.getActiveSpreadsheet().getName());
     props.setProperty("THU_MUC_CHAM_BAI", root.getId());
   }
+  return root;
+}
+
+function thuMucCham_(user) {
+  var root = thuMucGocCham_();
   var it = root.getFoldersByName(user.taiKhoan);
   return it.hasNext() ? it.next() : root.createFolder(user.taiKhoan);
 }
@@ -390,6 +402,261 @@ function docAnhCham_(req) {
   var file = timFile_(thuMucCham_(user), req.id + ".jpg");
   if (!file) return { ok: false, error: "Không tìm thấy ảnh." };
   return { ok: true, data: Utilities.base64Encode(file.getBlob().getBytes()) };
+}
+
+// ===== Đợt chấm đã lưu =====
+// DÙNG CHUNG cho mọi giáo viên đã đăng nhập: thư mục dot-cham-chung/ nằm ngay trong thư mục gốc dữ liệu chấm,
+// gồm ds-dot.json (danh sách) và dot-cham-chung/<mã đợt>/ có dot.json + ảnh bài làm <khóa ảnh>.jpg.
+// Khóa ảnh là <mã bài> hoặc <mã bài>_<phiên bản> (khi ảnh bị xoay).
+// Ai cũng xem, mở và lưu tiếp được; đợt ghi nhớ người lưu đầu tiên (user/owner), chỉ người đó hoặc
+// quản trị viên mới được đổi tên hoặc xóa. ws_save chỉ dọn ảnh nằm ngay trong thư mục riêng của từng giáo viên.
+
+var THU_MUC_DOT = "dot-cham-chung";
+var TEP_DS_DOT = "ds-dot.json";
+var SO_ANH_CHEP_MOI_LAN = 20; // chép nhiều đợt nhỏ để mỗi yêu cầu không chạy quá lâu
+var HET_PHIEN = "Phiên đăng nhập đã hết hạn, hãy đăng nhập lại.";
+
+// DriveApp vẫn trả về mục đã bỏ vào thùng rác khi tìm theo tên, nên phải lọc ra.
+function conSong_(iterator) {
+  var items = [];
+  while (iterator.hasNext()) {
+    var item = iterator.next();
+    if (!item.isTrashed()) items.push(item);
+  }
+  return items;
+}
+
+// Chỉ gọi ngoài khoaDanhSach_: lần đầu tạo thư mục cần khóa để hai yêu cầu cùng lúc không tạo trùng.
+function thuMucDot_() {
+  var parent = thuMucGocCham_();
+  var find = function () { return conSong_(parent.getFoldersByName(THU_MUC_DOT))[0]; };
+  return find() || khoaDanhSach_(function () { return find() || parent.createFolder(THU_MUC_DOT); });
+}
+
+function thuMucMotDot_(root, id, tao) {
+  return conSong_(root.getFoldersByName(id))[0] || (tao ? root.createFolder(id) : null);
+}
+
+function tepTrong_(folder, name) {
+  return conSong_(folder.getFilesByName(name))[0] || null;
+}
+
+function ghiTep_(folder, name, text) {
+  var file = tepTrong_(folder, name);
+  if (file) file.setContent(text); else folder.createFile(name, text, "application/json");
+}
+
+function tomTatDot_(rec) {
+  return {
+    id: rec.id, title: String(rec.title || "Đợt chấm").slice(0, 200),
+    className: String(rec.className || "").slice(0, 100), electiveClass: String(rec.electiveClass || "").slice(0, 100),
+    time: Number(rec.time) || 0, count: rec.papers.length,
+    reviewed: Number(rec.reviewed) || 0, bytes: Number(rec.bytes) || 0,
+    user: String(rec.user || ""), owner: String(rec.owner || "").slice(0, 100), editor: String(rec.editor || "").slice(0, 100)
+  };
+}
+
+// Người lưu đợt đầu tiên và quản trị viên được sửa tên / xóa; đợt cũ chưa ghi người lưu thì ai cũng sửa được.
+function duocSuaDot_(user, entry) {
+  return !!user.admin || !entry || !entry.user || entry.user === user.taiKhoan;
+}
+
+function tenNguoiDung_(user) {
+  return String(user.hoTen || user.taiKhoan);
+}
+
+function khongDuocSua_(entry, viec) {
+  return { ok: false, error: "Đợt chấm này do " + (entry.owner || entry.user) + " lưu, chỉ người đó hoặc quản trị viên được " + viec + "." };
+}
+
+// Đọc danh sách đợt; tệp danh sách hỏng hoặc mất thì dựng lại từ từng thư mục.
+function docDsDot_(root) {
+  var file = tepTrong_(root, TEP_DS_DOT);
+  if (file) {
+    try {
+      var saved = JSON.parse(file.getBlob().getDataAsString("UTF-8"));
+      if (saved && saved.sessions) return saved.sessions;
+    } catch (err) { console.warn("Danh sách đợt chấm bị hỏng, đang dựng lại: " + err.message); }
+  }
+  var sessions = {};
+  conSong_(root.getFolders()).forEach(function (folder) {
+    var dot = tepTrong_(folder, "dot.json");
+    if (!dot) return;
+    try {
+      var rec = JSON.parse(dot.getBlob().getDataAsString("UTF-8"));
+      sessions[rec.id] = tomTatDot_(rec);
+    } catch (err) { console.warn("Bỏ qua đợt chấm hỏng: " + err.message); }
+  });
+  return sessions;
+}
+
+function ghiDsDot_(root, sessions) {
+  ghiTep_(root, TEP_DS_DOT, JSON.stringify({ sessions: sessions }));
+}
+
+function khoaDanhSach_(run) {
+  var lock = LockService.getScriptLock();
+  lock.waitLock(20000);
+  try { return run(); } finally { lock.releaseLock(); }
+}
+
+function khoaAnhBai_(paper) {
+  return paper.imageRev ? paper.id + "_" + paper.imageRev : paper.id;
+}
+
+function dsDot_(req) {
+  var user = nguoiDung_(req.token);
+  if (!user) return { ok: false, error: HET_PHIEN, expired: true };
+  var sessions = docDsDot_(thuMucDot_());
+  return {
+    ok: true,
+    sessions: Object.keys(sessions).map(function (id) {
+      var item = {};
+      Object.keys(sessions[id]).forEach(function (key) { item[key] = sessions[id][key]; });
+      item.canEdit = duocSuaDot_(user, sessions[id]);
+      return item;
+    })
+  };
+}
+
+// Chỉ ghi đợt chấm vào danh sách khi đã đủ ảnh. Ảnh còn thiếu được chép từ đợt khác (req.from)
+// hoặc từ phiên đang mở (req.ws); ảnh không chép được thì trả về trong "missing" để trình duyệt tải lên.
+function luuDot_(req) {
+  var user = nguoiDung_(req.token);
+  if (!user) return { ok: false, error: HET_PHIEN, expired: true };
+  var invalid = { ok: false, error: "Dữ liệu đợt chấm không hợp lệ." };
+  if (typeof req.record !== "string" || req.record.length > 20 * 1024 * 1024) return invalid;
+  var rec = JSON.parse(req.record);
+  if (!rec || !idAnhHopLe_(rec.id) || !(Number(rec.time) > 0) || !Array.isArray(rec.papers) ||
+      !rec.papers.length || rec.papers.length > 200 ||
+      !rec.papers.every(function (p) { return p && idAnhHopLe_(p.id) && idAnhHopLe_(khoaAnhBai_(p)); })) return invalid;
+
+  var root = thuMucDot_();
+  var old = docDsDot_(root)[rec.id];
+  if (old && old.time > rec.time) return { ok: true, done: false, stale: true };
+
+  var folder = thuMucMotDot_(root, rec.id, true);
+  var have = {};
+  conSong_(folder.getFiles()).forEach(function (file) { have[file.getName()] = true; });
+
+  var teacher = null, sources = null, missing = [], remaining = 0, copied = 0;
+  var fromWorkspace = {};
+  (Array.isArray(req.ws) ? req.ws : []).forEach(function (id) { fromWorkspace[id] = true; });
+  rec.papers.forEach(function (paper) {
+    var key = khoaAnhBai_(paper), name = key + ".jpg";
+    if (have[name]) return;
+    if (copied >= SO_ANH_CHEP_MOI_LAN) { remaining += 1; return; } // để lần gọi sau
+    if (!sources) {
+      sources = (Array.isArray(req.from) ? req.from : []).filter(idAnhHopLe_).slice(0, 20)
+        .map(function (id) { return thuMucMotDot_(root, id, false); }).filter(Boolean);
+    }
+    var source = null;
+    for (var i = 0; i < sources.length && !source; i += 1) source = tepTrong_(sources[i], name);
+    if (!source && fromWorkspace[paper.id]) {
+      teacher = teacher || thuMucCham_(user);
+      source = tepTrong_(teacher, paper.id + ".jpg");
+    }
+    if (!source) { missing.push(key); return; }
+    source.makeCopy(name, folder);
+    have[name] = true;
+    copied += 1;
+  });
+  if (missing.length || remaining) return { ok: true, done: false, missing: missing, remaining: remaining };
+
+  return khoaDanhSach_(function () {
+    var sessions = docDsDot_(root);
+    var current = sessions[rec.id];
+    if (current && current.time > rec.time) return { ok: true, done: false, stale: true };
+    // Người lưu đầu tiên vẫn là chủ đợt; người lưu sau chỉ được ghi là người sửa gần nhất.
+    rec.user = (current && current.user) || user.taiKhoan;
+    rec.owner = (current && current.owner) || tenNguoiDung_(user);
+    rec.editor = tenNguoiDung_(user);
+    ghiTep_(folder, "dot.json", JSON.stringify(rec));
+    var keep = {};
+    rec.papers.forEach(function (paper) { keep[khoaAnhBai_(paper) + ".jpg"] = true; });
+    conSong_(folder.getFiles()).forEach(function (file) {
+      if (/\.jpg$/.test(file.getName()) && !keep[file.getName()]) file.setTrashed(true);
+    });
+    sessions[rec.id] = tomTatDot_(rec);
+    ghiDsDot_(root, sessions);
+    return { ok: true, done: true };
+  });
+}
+
+function taiDot_(req) {
+  var user = nguoiDung_(req.token);
+  if (!user) return { ok: false, error: HET_PHIEN, expired: true };
+  if (!idAnhHopLe_(req.sid)) return { ok: false, error: "Mã đợt chấm không hợp lệ." };
+  var folder = thuMucMotDot_(thuMucDot_(), req.sid, false);
+  var file = folder && tepTrong_(folder, "dot.json");
+  if (!file) return { ok: false, error: "Không tìm thấy đợt chấm trên Drive (có thể đã bị xóa)." };
+  return { ok: true, record: file.getBlob().getDataAsString("UTF-8") };
+}
+
+function luuAnhDot_(req) {
+  var user = nguoiDung_(req.token);
+  if (!user) return { ok: false, error: HET_PHIEN, expired: true };
+  if (!idAnhHopLe_(req.sid) || !idAnhHopLe_(req.key)) return { ok: false, error: "Mã ảnh không hợp lệ." };
+  if (typeof req.data !== "string" || !req.data || req.data.length > Math.ceil(6 * 1024 * 1024 / 3) * 4 ||
+      !/^[A-Za-z0-9+/]+={0,2}$/.test(req.data)) {
+    return { ok: false, error: "Ảnh bài làm không hợp lệ hoặc quá lớn." };
+  }
+  var bytes = Utilities.base64Decode(req.data);
+  if (bytes.length < 3 || (bytes[0] & 255) !== 255 || (bytes[1] & 255) !== 216 || (bytes[2] & 255) !== 255) {
+    return { ok: false, error: "Ảnh phải là JPEG." };
+  }
+  var folder = thuMucMotDot_(thuMucDot_(), req.sid, true);
+  var name = req.key + ".jpg";
+  if (!tepTrong_(folder, name)) folder.createFile(Utilities.newBlob(bytes, "image/jpeg", name));
+  return { ok: true };
+}
+
+function docAnhDot_(req) {
+  var user = nguoiDung_(req.token);
+  if (!user) return { ok: false, error: HET_PHIEN, expired: true };
+  if (!idAnhHopLe_(req.sid) || !idAnhHopLe_(req.key)) return { ok: false, error: "Mã ảnh không hợp lệ." };
+  var folder = thuMucMotDot_(thuMucDot_(), req.sid, false);
+  var file = folder && tepTrong_(folder, req.key + ".jpg");
+  if (!file) return { ok: false, error: "Không tìm thấy ảnh." };
+  return { ok: true, data: Utilities.base64Encode(file.getBlob().getBytes()) };
+}
+
+function doiTenDot_(req) {
+  var user = nguoiDung_(req.token);
+  if (!user) return { ok: false, error: HET_PHIEN, expired: true };
+  var title = String(req.title || "").trim().slice(0, 200);
+  if (!idAnhHopLe_(req.sid) || !title || !(Number(req.time) > 0)) return { ok: false, error: "Tên đợt chấm không hợp lệ." };
+  var root = thuMucDot_();
+  return khoaDanhSach_(function () {
+    var sessions = docDsDot_(root);
+    var folder = thuMucMotDot_(root, req.sid, false);
+    var file = folder && tepTrong_(folder, "dot.json");
+    if (!file || !sessions[req.sid]) return { ok: false, error: "Không tìm thấy đợt chấm trên Drive (có thể đã bị xóa)." };
+    if (!duocSuaDot_(user, sessions[req.sid])) return khongDuocSua_(sessions[req.sid], "đổi tên");
+    var rec = JSON.parse(file.getBlob().getDataAsString("UTF-8"));
+    rec.title = title;
+    rec.time = Math.max(Number(req.time), Number(rec.time) + 1);
+    file.setContent(JSON.stringify(rec));
+    sessions[req.sid] = tomTatDot_(rec);
+    ghiDsDot_(root, sessions);
+    return { ok: true, time: rec.time };
+  });
+}
+
+// Xóa = bỏ vào thùng rác Drive (còn khôi phục được trong 30 ngày).
+function xoaDot_(req) {
+  var user = nguoiDung_(req.token);
+  if (!user) return { ok: false, error: HET_PHIEN, expired: true };
+  if (!idAnhHopLe_(req.sid)) return { ok: false, error: "Mã đợt chấm không hợp lệ." };
+  var root = thuMucDot_();
+  return khoaDanhSach_(function () {
+    var sessions = docDsDot_(root);
+    if (!duocSuaDot_(user, sessions[req.sid])) return khongDuocSua_(sessions[req.sid], "xóa");
+    conSong_(root.getFoldersByName(req.sid)).forEach(function (folder) { folder.setTrashed(true); });
+    delete sessions[req.sid];
+    ghiDsDot_(root, sessions);
+    return { ok: true };
+  });
 }
 
 // ===== Công bố điểm cho học sinh tự tra cứu (không cần đăng nhập, chỉ xem) =====
