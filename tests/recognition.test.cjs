@@ -297,3 +297,32 @@ test('regradeAll reads every paper again, warns about edited ones and stops when
     assert.equal(cancelled.updated, 0);
   });
 });
+
+test('review dialog steps to the previous and next paper and keeps the edited fields', async () => {
+  const page = extractModuleSource(baseHtml);
+  assert.match(baseHtml, /id="review-prev"[\s\S]*id="review-pos"[\s\S]*id="review-next"/);
+  const fn = page.slice(page.indexOf('async function reviewStep'), page.indexOf('const stepAction'));
+  const papers = [{ id: 'a' }, { id: 'b' }, { id: 'c' }];
+  const log = [];
+  const context = vm.createContext({
+    state: { papers, active: papers[1], busy: false },
+    storeReviewFields: () => log.push('store'), updateState: () => log.push('update'),
+    reviewPaper: async id => { log.push('open ' + id); context.state.active = papers.find(p => p.id === id); },
+  });
+  vm.runInContext(fn, context);
+  await context.reviewStep(1);
+  assert.deepEqual(log, ['store', 'update', 'open c']);
+  log.length = 0;
+  await context.reviewStep(1);
+  assert.deepEqual(log, [], 'no paper after the last one');
+  await context.reviewStep(-1); await context.reviewStep(-1);
+  assert.deepEqual(log.filter(l => l.startsWith('open')), ['open b', 'open a']);
+  log.length = 0;
+  await context.reviewStep(-1);
+  assert.deepEqual(log, [], 'no paper before the first one');
+  context.state.busy = true;
+  await context.reviewStep(1);
+  assert.deepEqual(log, [], 'ignored while a paper is loading');
+  assert.match(page, /\$\('review-pos'\)\.textContent=\(idx\+1\)\+' \/ '\+state\.papers\.length/);
+  assert.match(page, /event\.key!=='ArrowLeft'&&event\.key!=='ArrowRight'/);
+});
