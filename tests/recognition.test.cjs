@@ -242,6 +242,7 @@ test('papers recognised or saved by an older version re-detect their page square
   const manual = { markers: 'keep', manualCorners: true };
   ctx.ensureMarkers(manual, t);
   assert.equal(manual.markers, 'keep', 'manual corners are left alone');
-  assert.match(page, /function paintOverlay\(p,ctx\)\{ensureMarkers\(p,state\.template\)/);
+  assert.match(page, /function paintOverlay\(p,ctx\)\{ensureMarkers\(p,state\.template\);if\(p\.offsetsVersion!==MARKERS_VERSION\)refreshOffsets\(p,state\.template\);/);
+  assert.match(page, /found\.markersVersion!==MARKERS_VERSION&&!found\.note/);
   assert.match(page, /function recognizePaper\(p\)\{const t=state\.template;ensureMarkers\(p,t\);/);
 });
