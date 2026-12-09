@@ -246,3 +246,54 @@ test('papers recognised or saved by an older version re-detect their page square
   assert.match(page, /found\.readVersion!==MARKERS_VERSION&&!found\.note/);
   assert.match(page, /function recognizePaper\(p\)\{const t=state\.template;ensureMarkers\(p,t\);/);
 });
+
+test('the batch re-recognise button reads every paper again, including confirmed ones, after a warning', () => {
+  const page = extractModuleSource(baseHtml);
+  assert.match(baseHtml, /id="regrade-btn"/);
+  const body = page.slice(page.indexOf('async function regradeAll'), page.indexOf('async function gradeAll'));
+  assert.ok(body.includes('confirm('), 'must warn before overwriting confirmed papers');
+  assert.ok(!/if\(p\.reviewed\)continue/.test(body), 'confirmed papers are not skipped');
+  assert.ok(body.includes('p.markers=undefined') && body.includes('recognizePaper(p)'), 'squares are detected again, then the paper is read');
+  assert.match(page, /\$\('regrade-btn'\)\.onclick=action\(regradeAll\)/);
+  assert.match(page, /\$\('regrade-btn'\)\.disabled=!n\|\|!state\.keys\.size\|\|state\.busy/);
+});
+
+test('regradeAll reads every paper again, warns about edited ones and stops when cancelled', async () => {
+  const page = extractModuleSource(baseHtml);
+  const fn = page.slice(page.indexOf('async function regradeAll'), page.indexOf('async function gradeAll'));
+  function run(confirmResult) {
+    const log = { confirm: [], read: [], toast: [], view: [], updated: 0 };
+    const papers = [
+      { fileName: 'a', reviewed: true, answers: {}, markers: 'old' },
+      { fileName: 'b', reviewed: false, answers: { 1: { status: 'manual' } }, markers: 'old' },
+      { fileName: 'c', reviewed: false, answers: { 1: { status: 'ok' } }, markers: 'old' },
+      { fileName: 'd', reviewed: false, answers: {}, manualCorners: true, markers: 'hand' },
+      { fileName: 'e', reviewed: false, answers: {}, broken: true },
+    ];
+    const context = vm.createContext({
+      Object, Promise, state: { keys: new Map([['1', {}]]), papers },
+      confirm: msg => { log.confirm.push(msg); return confirmResult; },
+      progress() {}, endProgress() {}, pause: () => Promise.resolve(),
+      ensurePaperImage: async p => { if (p.broken) throw Error('no image'); },
+      recognizePaper: p => { log.read.push([p.fileName, p.markers]); },
+      updateState: () => { log.updated++; }, showView: v => log.view.push(v),
+      toast: (m, e) => log.toast.push([m, e]),
+    });
+    vm.runInContext(fn, context);
+    return context.regradeAll().then(() => log);
+  }
+  return run(true).then(async log => {
+    assert.equal(log.confirm.length, 1);
+    assert.match(log.confirm[0], /5 bài/);
+    assert.match(log.confirm[0], /2 bài đã xác nhận hoặc sửa tay/);
+    assert.deepEqual(log.read.map(r => r[0]), ['a', 'b', 'c', 'd'], 'every paper with an image is read, confirmed or not');
+    assert.deepEqual(Object.fromEntries(log.read), { a: undefined, b: undefined, c: undefined, d: 'hand' }, 'page squares are detected again except for manual corners');
+    assert.equal(log.updated, 1);
+    assert.deepEqual(log.view, ['results']);
+    assert.match(log.toast[0][0], /Đã nhận dạng lại 4 bài; 1 bài không tải được ảnh/);
+    assert.equal(log.toast[0][1], true);
+    const cancelled = await run(false);
+    assert.deepEqual(cancelled.read, [], 'nothing is read when the teacher cancels');
+    assert.equal(cancelled.updated, 0);
+  });
+});
