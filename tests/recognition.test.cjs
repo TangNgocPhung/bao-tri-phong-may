@@ -223,3 +223,25 @@ test('a missing printed square is not replaced by the neighbouring square 35 uni
   assert.ok(Math.hypot(below.x - 294, below.y - 786) < 2, 'and it is matched to itself');
   for (const e of found.slice(4)) assert.ok(Math.hypot(e.x - e.rx, e.y - e.ry) < 2, `square ${e.rx},${e.ry} matched to the wrong blob`);
 });
+
+test('papers recognised or saved by an older version re-detect their page squares', () => {
+  const ctx = loadRecognitionContext(extractModuleSource(baseHtml));
+  const calls = [];
+  ctx.detectMarkers = () => { calls.push(1); return 'fresh'; };
+  const page = extractModuleSource(baseHtml);
+  const start = page.indexOf('const MARKERS_VERSION');
+  const end = page.indexOf('function recognizePaper');
+  assert.ok(start > 0 && end > start, 'ensureMarkers must exist before recognizePaper');
+  vm.runInContext(page.slice(start, end), ctx);
+  const t = { markers: [[0, 0]] };
+  const old = { markers: 'stale', manualCorners: false };
+  ctx.ensureMarkers(old, t);
+  assert.equal(old.markers, 'fresh', 'markers saved by an older version are replaced');
+  ctx.ensureMarkers(old, t);
+  assert.equal(calls.length, 1, 'current markers are not detected again');
+  const manual = { markers: 'keep', manualCorners: true };
+  ctx.ensureMarkers(manual, t);
+  assert.equal(manual.markers, 'keep', 'manual corners are left alone');
+  assert.match(page, /function paintOverlay\(p,ctx\)\{ensureMarkers\(p,state\.template\)/);
+  assert.match(page, /function recognizePaper\(p\)\{const t=state\.template;ensureMarkers\(p,t\);/);
+});
