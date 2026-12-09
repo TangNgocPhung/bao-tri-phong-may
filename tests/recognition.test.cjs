@@ -326,3 +326,21 @@ test('review dialog steps to the previous and next paper and keeps the edited fi
   assert.match(page, /\$\('review-pos'\)\.textContent=\(idx\+1\)\+' \/ '\+state\.papers\.length/);
   assert.match(page, /event\.key!=='ArrowLeft'&&event\.key!=='ArrowRight'/);
 });
+
+test('confirming a paper moves on to the next unconfirmed paper instead of closing the dialog', () => {
+  const page = extractModuleSource(baseHtml);
+  const fn = page.slice(page.indexOf('function nextUnconfirmed'), page.indexOf("$('confirm-paper').onclick"));
+  const mk = flags => flags.map((reviewed, i) => ({ id: 'p' + i, reviewed }));
+  const context = vm.createContext({ state: { papers: mk([false, true, false, true, false]) } });
+  vm.runInContext(fn, context);
+  const [a, b, c, d, e] = context.state.papers;
+  assert.equal(context.nextUnconfirmed(a), c, 'skips confirmed papers');
+  assert.equal(context.nextUnconfirmed(c), e);
+  assert.equal(context.nextUnconfirmed(e), a, 'wraps around to the first unconfirmed paper');
+  a.reviewed = true; c.reviewed = true; e.reviewed = true;
+  assert.equal(context.nextUnconfirmed(c), undefined, 'nothing left once every paper is confirmed');
+  const handler = page.slice(page.indexOf("$('confirm-paper').onclick"), page.indexOf("$('confirm-paper').onclick") + 1400);
+  assert.match(handler, /p\.reviewed=true;updateState\(\);/);
+  assert.match(handler, /next=nextUnconfirmed\(p\);if\(next\)\{await reviewPaper\(next\.id\);/);
+  assert.match(handler, /else\{\$\('review-dialog'\)\.close\(\);toast\(done\+' Đã xác nhận hết/);
+});
