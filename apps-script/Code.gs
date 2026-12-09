@@ -21,7 +21,8 @@ var SHEET_GV = "GiaoVien";
 var SHEET_LOI = "LoiMay";
 var TT_CHUA = "Chưa xử lý";
 var TT_XONG = "Đã xong";
-var TOKEN_TTL = 6 * 60 * 60; // giây (tối đa của CacheService)
+var TOKEN_TTL = 6 * 60 * 60; // giây (mã phiên cũ trong CacheService, chỉ còn để tương thích)
+var PHIEN_NGAY = 90; // đăng nhập giữ tối đa 90 ngày, hoặc đến khi giáo viên bấm Đăng xuất
 
 // Số máy tối đa của từng phòng — phải khớp data/phong-may.js
 var PHONG = { PM1: 48, PM2: 50, PM3: 50, PM4: 60, PM5: 48 };
@@ -103,6 +104,7 @@ function doPost(e) {
     var req = JSON.parse(e.postData.contents);
     switch (req.action) {
       case "login": out = dangNhap_(req); break;
+      case "me": out = kiemTraPhien_(req); break;
       case "logout": CacheService.getScriptCache().remove("t_" + req.token); out = { ok: true }; break;
       case "submit": out = ghiLoi_(req); break;
       case "list": out = layDanhSach_(req); break;
@@ -134,6 +136,12 @@ function doPost(e) {
     .setMimeType(ContentService.MimeType.JSON);
 }
 
+function kiemTraPhien_(req) {
+  var user = nguoiDung_(req.token);
+  if (!user) return { ok: false, error: "Phiên đăng nhập đã hết hạn, hãy đăng nhập lại.", expired: true };
+  return { ok: true, hoTen: user.hoTen };
+}
+
 function doGet() {
   return ContentService.createTextOutput("API ghi lỗi máy đang chạy.");
 }
@@ -154,21 +162,63 @@ function dangNhap_(req) {
     var saved = String(rows[i][1]);
     var khop = saved.indexOf("sha256:") === 0 ? saved === bam_(matKhau) : saved === matKhau;
     if (tk && tk === taiKhoan && khop) {
-      var token = Utilities.getUuid();
       var user = {
         taiKhoan: tk,
         hoTen: String(rows[i][2] || tk).replace(/^Nguyễn Thị Kim Phung$/, "Nguyễn Thị Kim Phụng"),
         admin: String(rows[i][3] || "").trim().toLowerCase() === "admin"
       };
-      CacheService.getScriptCache().put("t_" + token, JSON.stringify(user), TOKEN_TTL);
-      return { ok: true, token: token, hoTen: user.hoTen };
+      return { ok: true, token: taoToken_(user), hoTen: user.hoTen };
     }
   }
   Utilities.sleep(800); // làm chậm việc dò mật khẩu
   return { ok: false, error: "Sai tài khoản hoặc mật khẩu." };
 }
 
+// Mã phiên tự chứa, có ký HMAC: không phụ thuộc CacheService (tối đa 6 giờ) nên đăng nhập giữ được nhiều ngày.
+var khoaKyCache_ = null;
+function khoaKy_() {
+  if (khoaKyCache_) return khoaKyCache_;
+  var props = PropertiesService.getScriptProperties();
+  var key = props.getProperty("TOKEN_SECRET");
+  if (!key) {
+    key = Utilities.getUuid() + Utilities.getUuid();
+    props.setProperty("TOKEN_SECRET", key);
+  }
+  khoaKyCache_ = key;
+  return key;
+}
+
+function kyToken_(body) {
+  return Utilities.base64EncodeWebSafe(Utilities.computeHmacSha256Signature(body, khoaKy_()));
+}
+
+function phienBan_() {
+  return PropertiesService.getScriptProperties().getProperty("TOKEN_VERSION") || "1";
+}
+
+function taoToken_(user) {
+  var body = Utilities.base64EncodeWebSafe(JSON.stringify({ u: user, e: Date.now() + PHIEN_NGAY * 86400000, v: phienBan_() }), Utilities.Charset.UTF_8);
+  return "s." + body + "." + kyToken_(body);
+}
+
+function docToken_(token) {
+  var parts = String(token || "").split(".");
+  if (parts.length !== 3 || parts[0] !== "s") return null;
+  if (kyToken_(parts[1]) !== parts[2]) return null;
+  var data;
+  try { data = JSON.parse(Utilities.newBlob(Utilities.base64DecodeWebSafe(parts[1])).getDataAsString("UTF-8")); } catch (err) { return null; }
+  if (!data || !data.u || !(data.e > Date.now()) || String(data.v) !== phienBan_()) return null;
+  return data.u;
+}
+
+// Chạy trong trình soạn thảo để buộc mọi giáo viên đăng nhập lại (ví dụ khi mất máy hoặc đổi người quản lý).
+function dangXuatTatCa() {
+  PropertiesService.getScriptProperties().setProperty("TOKEN_VERSION", String(Number(phienBan_()) + 1));
+}
+
 function nguoiDung_(token) {
+  var user = docToken_(token);
+  if (user) return user;
   var raw = token && CacheService.getScriptCache().get("t_" + token);
   return raw ? JSON.parse(raw) : null;
 }

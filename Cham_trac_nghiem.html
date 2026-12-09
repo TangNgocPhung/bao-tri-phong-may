@@ -71,7 +71,7 @@ body.grading-locked> :not(#grading-login):not(script){display:none!important}
 <section id="grading-login" class="grading-login" aria-labelledby="grading-login-title"><div class="login-deco" aria-hidden="true"><span class="blob b1"></span><span class="blob b2"></span><svg class="bubbles" viewBox="0 0 260 160"><g fill="none" stroke="#155e50" stroke-opacity=".28" stroke-width="2"><circle cx="20" cy="20" r="10"/><circle cx="60" cy="20" r="10"/><circle cx="100" cy="20" r="10"/><circle cx="140" cy="20" r="10"/><circle cx="20" cy="60" r="10"/><circle cx="60" cy="60" r="10"/><circle cx="100" cy="60" r="10"/><circle cx="140" cy="60" r="10"/><circle cx="20" cy="100" r="10"/><circle cx="60" cy="100" r="10"/><circle cx="100" cy="100" r="10"/><circle cx="140" cy="100" r="10"/></g><g fill="#155e50" fill-opacity=".5"><circle cx="60" cy="20" r="7"/><circle cx="20" cy="60" r="7"/><circle cx="140" cy="60" r="7"/><circle cx="100" cy="100" r="7"/></g></svg></div>
 <div class="grading-login-card"><div class="login-head"><div class="grading-login-mark">✓</div><div><p class="eyebrow">TRẮC NGHIỆM · TIN HỌC</p><h1 id="grading-login-title">Tra cứu điểm</h1></div></div>
 <section class="lookup" aria-labelledby="lookup-title"><h2 id="lookup-title">Xem điểm và bài làm của em</h2><small>Không cần đăng nhập. Nhập họ và tên đầy đủ cùng lớp để xem điểm và bài làm của mình (chỉ xem, không sửa được).</small><form id="lookup-form"><input id="lookup-name" maxlength="80" autocomplete="off" placeholder="Vd: Nguyễn Minh Anh" aria-label="Họ và tên học sinh" required><input id="lookup-class" maxlength="30" autocomplete="off" placeholder="Lớp, vd: 11A4" aria-label="Lớp" required><button type="submit" id="lookup-submit" class="btn primary">Tra cứu</button></form><p id="lookup-message" class="lookup-msg" role="alert" aria-live="polite"></p><div id="lookup-results"></div></section>
-<div id="teacher-box" hidden><h2 class="teacher-title">Đăng nhập giáo viên</h2><p class="helper">Đăng nhập bằng tài khoản Bảo trì phòng máy.</p><form id="grading-login-form"><label for="grading-username">Tài khoản</label><input id="grading-username" name="username" autocomplete="username" required maxlength="120"><label for="grading-password">Mật khẩu</label><input id="grading-password" name="password" type="password" autocomplete="current-password" required><label class="grading-show"><input id="grading-show-password" type="checkbox"> Hiện mật khẩu</label><button id="grading-login-submit" type="submit" class="btn primary">Đăng nhập</button></form><p id="grading-login-message" role="alert" aria-live="polite"></p><small>Cần Internet để đăng nhập. Nếu quên mật khẩu, liên hệ người quản lý tài khoản.</small></div>
+<div id="teacher-box" hidden><h2 class="teacher-title">Đăng nhập giáo viên</h2><p class="helper">Đăng nhập bằng tài khoản Bảo trì phòng máy.</p><form id="grading-login-form"><label for="grading-username">Tài khoản</label><input id="grading-username" name="username" autocomplete="username" required maxlength="120"><label for="grading-password">Mật khẩu</label><input id="grading-password" name="password" type="password" autocomplete="current-password" required><label class="grading-show"><input id="grading-show-password" type="checkbox"> Hiện mật khẩu</label><label class="grading-show"><input id="grading-remember" type="checkbox" checked> Giữ đăng nhập trên máy này</label><button id="grading-login-submit" type="submit" class="btn primary">Đăng nhập</button></form><p id="grading-login-message" role="alert" aria-live="polite"></p><small>Cần Internet để đăng nhập. Nếu quên mật khẩu, liên hệ người quản lý tài khoản.</small></div>
 <div class="login-foot"><button type="button" id="teacher-toggle" class="teacher-link" aria-expanded="false" aria-controls="teacher-box">Bạn là GV?</button></div><noscript>Bạn cần bật JavaScript để đăng nhập và chấm bài.</noscript></div></section>
 <script>document.getElementById('teacher-toggle').onclick=()=>{const box=document.getElementById('teacher-box'),open=box.hidden;box.hidden=!open;document.getElementById('teacher-toggle').setAttribute('aria-expanded',String(open));if(open){document.getElementById('grading-username').focus();box.scrollIntoView({behavior:'smooth',block:'nearest'});}};</script>
 <svg class="sprite" xmlns="http://www.w3.org/2000/svg"><defs>
@@ -266,9 +266,42 @@ async function requireLogin() {
   document.getElementById('grading-show-password').addEventListener('change', event => {
     password.type = event.target.checked ? 'text' : 'password';
   });
-  // No passwords or tokens are persisted. Reloading requires a fresh server login.
+  // Mật khẩu không bao giờ được lưu. Nếu giáo viên chọn "Giữ đăng nhập", chỉ lưu mã phiên do máy chủ cấp
+  // (hết hạn sau 90 ngày) để mở lại trang không phải đăng nhập; bấm Đăng xuất là xóa ngay.
+  const LOGIN_KEY = 'grading-login-v1';
+  const saveLogin = (account, result) => { try { localStorage.setItem(LOGIN_KEY, JSON.stringify({account, token: result.token, hoTen: result.hoTen || ''})); } catch { /* Không lưu được thì lần sau đăng nhập lại. */ } };
+  const forgetLogin = () => { try { localStorage.removeItem(LOGIN_KEY); } catch { /* ignore */ } };
+  const savedLogin = (() => { try { const v = JSON.parse(localStorage.getItem(LOGIN_KEY) || 'null'); return v && typeof v.token === 'string' && v.token && typeof v.account === 'string' && v.account ? v : null; } catch { return null; } })();
   return new Promise(resolve => {
     let pending = false;
+    const enter = (result, account) => {
+      gradingToken = result.token;
+      password.value = '';
+      password.type = 'password';
+      document.getElementById('grading-show-password').checked = false;
+      window.gradingAccount = account;
+      document.getElementById('grading-user').textContent = result.hoTen || account;
+      document.getElementById('grading-login').hidden = true;
+      document.body.classList.remove('grading-locked');
+      const logout = document.getElementById('grading-logout');
+      logout.addEventListener('click', async () => {
+        logout.disabled = true;
+        try { await flushWorkspace(); } catch { /* handled below */ }
+        if (WS.dirty && !window.confirm('Chưa lưu được dữ liệu lên máy chủ. Đăng xuất bây giờ sẽ mất thay đổi gần nhất. Vẫn đăng xuất?')) { logout.disabled = false; return; }
+        forgetLogin();
+        window.gradingSigningOut = true;
+        document.body.classList.add('grading-locked');
+        document.querySelectorAll('dialog[open]').forEach(dialog => dialog.close());
+        document.getElementById('grading-login').hidden = false;
+        form.hidden = true;
+        message.textContent = 'Đang đăng xuất…';
+        try { await send({action: 'logout', token: result.token}); } catch { /* Local state is cleared regardless of network. */ }
+        WS.dirty = false;
+        window.onbeforeunload = null;
+        window.location.reload();
+      });
+      resolve(result);
+    };
     form.addEventListener('submit', async event => {
       event.preventDefault();
       if (pending || !form.reportValidity()) return;
@@ -282,31 +315,9 @@ async function requireLogin() {
           message.textContent = result.error || 'Sai tài khoản hoặc mật khẩu.';
           return;
         }
-        gradingToken = result.token;
-        password.value = '';
-        password.type = 'password';
-        document.getElementById('grading-show-password').checked = false;
-        window.gradingAccount = username.value.trim();
-        document.getElementById('grading-user').textContent = result.hoTen || username.value.trim();
-        document.getElementById('grading-login').hidden = true;
-        document.body.classList.remove('grading-locked');
-        const logout = document.getElementById('grading-logout');
-        logout.addEventListener('click', async () => {
-          logout.disabled = true;
-          try { await flushWorkspace(); } catch { /* handled below */ }
-          if (WS.dirty && !window.confirm('Chưa lưu được dữ liệu lên máy chủ. Đăng xuất bây giờ sẽ mất thay đổi gần nhất. Vẫn đăng xuất?')) { logout.disabled = false; return; }
-          window.gradingSigningOut = true;
-          document.body.classList.add('grading-locked');
-          document.querySelectorAll('dialog[open]').forEach(dialog => dialog.close());
-          document.getElementById('grading-login').hidden = false;
-          form.hidden = true;
-          message.textContent = 'Đang đăng xuất…';
-          try { await send({action: 'logout', token: result.token}); } catch { /* Local state is cleared regardless of network. */ }
-          WS.dirty = false;
-          window.onbeforeunload = null;
-          window.location.reload();
-        });
-        resolve(result);
+        const account = username.value.trim();
+        enter(result, account);
+        if (document.getElementById('grading-remember').checked) saveLogin(account, result);
       } catch (error) {
         message.textContent = error.name === 'TimeoutError'
           ? 'Máy chủ phản hồi chậm. Vui lòng thử lại.'
@@ -317,6 +328,21 @@ async function requireLogin() {
         button.textContent = 'Đăng nhập';
       }
     });
+    if (savedLogin) {
+      pending = true;
+      button.disabled = true;
+      message.textContent = 'Đang kiểm tra đăng nhập…';
+      (async () => {
+        try {
+          const check = await send({action: 'me', token: savedLogin.token});
+          if (check.ok) { enter({token: savedLogin.token, hoTen: check.hoTen || savedLogin.hoTen}, savedLogin.account); return; }
+          if (check.expired) forgetLogin();
+          message.textContent = check.expired ? 'Phiên đăng nhập đã hết hạn, hãy đăng nhập lại.' : '';
+        } catch { message.textContent = ''; }
+        pending = false;
+        button.disabled = false;
+      })();
+    }
   });
 }
 
