@@ -14,42 +14,90 @@ const iterator = values => {
   return { hasNext: () => i < values.length, next: () => values[i++] };
 };
 
-// A tiny in-memory Drive. Like DriveApp, name searches also return trashed items.
+// The teacher's own workspace folder still lives on Drive (ws.json and scan images): a tiny in-memory stand-in.
 class File {
-  constructor(name, content) { this.name = name; this.content = content; this.trashed = false; }
-  getName() { return this.name; }
-  isTrashed() { return this.trashed; }
-  setTrashed(value) { this.trashed = value; }
-  setContent(text) { this.content = text; }
-  getBlob() {
-    return { getDataAsString: () => String(this.content), getBytes: () => this.content };
-  }
-  makeCopy(name, folder) { return folder.add(new File(name, this.content)); }
+  constructor(name, content) { this.name = name; this.content = content; }
+  getBlob() { return { getBytes: () => this.content }; }
 }
 class Folder {
-  constructor(name) { this.name = name; this.files = []; this.folders = []; this.trashed = false; }
-  getName() { return this.name; }
-  isTrashed() { return this.trashed; }
-  setTrashed(value) { this.trashed = value; }
-  add(file) { this.files.push(file); return file; }
-  createFile(name, content) {
-    return this.add(typeof name === 'string' ? new File(name, content) : new File(name.name, name.bytes));
-  }
-  createFolder(name) { const folder = new Folder(name); this.folders.push(folder); return folder; }
-  getFiles() { return iterator(this.files.slice()); }
-  getFolders() { return iterator(this.folders.slice()); }
+  constructor(name) { this.name = name; this.files = []; }
+  createFile(name, content) { const file = new File(name, content); this.files.push(file); return file; }
   getFilesByName(name) { return iterator(this.files.filter(f => f.name === name)); }
-  getFoldersByName(name) { return iterator(this.folders.filter(f => f.name === name)); }
-  live(name) { return this.folders.find(f => f.name === name && !f.trashed); }
-  liveFiles() { return this.files.filter(f => !f.trashed).map(f => f.name).sort(); }
+}
+
+const SERVICE_KEY = 'sb_secret_test';
+
+// An in-memory Supabase: only the REST and Storage calls that Code.gs makes.
+function fakeSupabase() {
+  const rows = new Map(), objects = new Map(), requests = [];
+  const state = { failWith: 0, key: SERVICE_KEY };
+  const reply = (code, body) => ({
+    getResponseCode: () => code,
+    getContentText: () => Buffer.isBuffer(body) ? body.toString() : typeof body === 'string' ? body : JSON.stringify(body),
+    getContent: () => body
+  });
+  const idFilter = u => { const v = u.searchParams.get('id'); return v && v.startsWith('eq.') ? v.slice(3) : null; };
+  const fetch = (url, options) => {
+    const u = new URL(url), method = options.method.toUpperCase(), p = decodeURIComponent(u.pathname);
+    requests.push({ method, path: p, headers: options.headers });
+    assert.equal(u.origin, 'https://test.supabase.co');
+    assert.equal(options.headers.apikey, state.key);
+    if (state.failWith) return reply(state.failWith, { message: 'boom' });
+    const json = options.contentType === 'application/json' ? JSON.parse(options.payload) : null;
+    if (p === '/rest/v1/dot_cham') {
+      const id = idFilter(u);
+      if (method === 'GET') {
+        const columns = u.searchParams.get('select').split(',');
+        return reply(200, [...rows.values()].filter(r => !id || r.id === id)
+          .map(r => Object.fromEntries(columns.map(c => [c, r[c]]))));
+      }
+      if (method === 'POST') {
+        assert.equal(u.searchParams.get('on_conflict'), 'id');
+        assert.match(options.headers.Prefer, /merge-duplicates/);
+        json.forEach(r => rows.set(r.id, { ...rows.get(r.id), ...r }));
+        return reply(201, '');
+      }
+      if (method === 'DELETE') { assert.ok(id, 'refusing to delete every row'); rows.delete(id); return reply(204, ''); }
+    }
+    if (p === '/storage/v1/object/list/dot-cham' && method === 'POST') {
+      return reply(200, [...objects.keys()].filter(k => k.startsWith(json.prefix + '/'))
+        .map(k => ({ name: k.slice(json.prefix.length + 1) })));
+    }
+    if (p === '/storage/v1/object/copy' && method === 'POST') {
+      if (!objects.has(json.sourceKey)) return reply(404, { error: 'not_found' });
+      if (objects.has(json.destinationKey)) return reply(409, { error: 'Duplicate' });
+      objects.set(json.destinationKey, objects.get(json.sourceKey));
+      return reply(200, { Key: json.destinationKey });
+    }
+    if (p === '/storage/v1/object/dot-cham' && method === 'DELETE') {
+      json.prefixes.forEach(k => objects.delete(k));
+      return reply(200, []);
+    }
+    if (p.startsWith('/storage/v1/object/dot-cham/')) {
+      const key = p.slice('/storage/v1/object/dot-cham/'.length);
+      if (method === 'POST') {
+        assert.equal(options.contentType, 'image/jpeg');
+        if (objects.has(key) && options.headers['x-upsert'] !== 'true') return reply(409, { error: 'Duplicate' });
+        objects.set(key, Buffer.from(options.payload));
+        return reply(200, { Key: key });
+      }
+      if (method === 'GET') return objects.has(key) ? reply(200, objects.get(key)) : reply(400, { error: 'not_found' });
+    }
+    return reply(404, { error: 'unexpected ' + method + ' ' + p });
+  };
+  return { fetch, rows, objects, requests, state };
 }
 
 function server() {
-  const teachers = {};
-  const root = new Folder('goc');
+  const teachers = {}, logs = [];
+  const supabase = fakeSupabase();
+  const props = { SUPABASE_URL: 'https://test.supabase.co/', SUPABASE_SERVICE_KEY: SERVICE_KEY };
   const context = vm.createContext({ console,
     ContentService: { MimeType: {}, createTextOutput: text => ({ setMimeType: () => text }) },
     LockService: { getScriptLock: () => ({ waitLock() {}, releaseLock() {} }) },
+    PropertiesService: { getScriptProperties: () => ({ getProperty: key => props[key] }) },
+    UrlFetchApp: { fetch: supabase.fetch },
+    Logger: { log: text => logs.push(text) },
     Utilities: {
       base64Decode: text => Buffer.from(text, 'base64'),
       base64Encode: bytes => Buffer.from(bytes).toString('base64'),
@@ -57,12 +105,11 @@ function server() {
     } });
   vm.runInContext(backend, context);
   context.nguoiDung_ = token => token ? { taiKhoan: token, hoTen: 'GV ' + token, admin: token === 'admin' } : null;
-  context.thuMucGocCham_ = () => root;
   context.thuMucCham_ = user => teachers[user.taiKhoan] ||= new Folder(user.taiKhoan);
   const call = (payload, token = 'gv') =>
     JSON.parse(context.doPost({ postData: { contents: JSON.stringify({ token, ...payload }) } }));
-  const sessionFolder = id => root.live('dot-cham-chung')?.live(id);
-  return { context, call, teachers, root, sessionFolder };
+  const images = sid => [...supabase.objects.keys()].filter(k => k.startsWith(sid + '/')).map(k => k.slice(sid.length + 1)).sort();
+  return { context, call, teachers, props, logs, supabase, images };
 }
 
 const paper = (id, extra = {}) => ({ id, reviewed: true, ...extra });
@@ -71,7 +118,7 @@ const record = (id, papers, time = 1000, extra = {}) =>
 const upload = (srv, sid, key, tag = 1) =>
   srv.call({ action: 'ws_dot_image', sid, key, data: jpeg(tag).toString('base64') });
 
-test('a session is listed only after every image is on Drive', () => {
+test('a session is listed only after every image is stored', () => {
   const srv = server();
   const request = { action: 'ws_dot_save', record: record('s1', [paper('a'), paper('b')]) };
   assert.deepEqual(srv.call(request), { ok: true, done: false, missing: ['a', 'b'], remaining: 0 });
@@ -96,7 +143,8 @@ test('images already synced with the open workspace are copied in small batches'
   assert.equal(srv.call(request).remaining, 25);
   assert.equal(srv.call(request).remaining, 5);
   assert.equal(srv.call(request).done, true);
-  assert.equal(srv.sessionFolder('s1').liveFiles().filter(n => n.endsWith('.jpg')).length, 45);
+  assert.equal(srv.images('s1').length, 45);
+  assert.equal(srv.supabase.rows.get('s1').paper_count, 45);
 });
 
 test('a workspace image is not used unless the browser says it is current', () => {
@@ -114,13 +162,13 @@ test('merged sessions copy images from their sources; removed and rotated images
   }
   assert.equal(srv.call({ action: 'ws_dot_save', record: record('s2', [paper('a'), paper('b')], 2000),
     from: ['s1', 's2'] }).done, true);
-  assert.deepEqual(srv.sessionFolder('s2').liveFiles(), ['a.jpg', 'b.jpg', 'dot.json']);
+  assert.deepEqual(srv.images('s2'), ['a.jpg', 'b.jpg']);
 
   const rotated = { action: 'ws_dot_save', record: record('s2', [paper('b', { imageRev: 'r1' })], 3000) };
   assert.deepEqual(srv.call(rotated).missing, ['b_r1']);
   upload(srv, 's2', 'b_r1', 9);
   assert.equal(srv.call(rotated).done, true);
-  assert.deepEqual(srv.sessionFolder('s2').liveFiles(), ['b_r1.jpg', 'dot.json']);
+  assert.deepEqual(srv.images('s2'), ['b_r1.jpg']);
 });
 
 test('an older copy never overwrites a newer one', () => {
@@ -167,19 +215,18 @@ test('only the owner or an admin can rename or delete a shared session', () => {
   assert.equal(srv.call({ action: 'ws_dot_list' }, 'other').sessions.length, 0);
 });
 
-test('rename, delete, re-upload after delete, and a rebuilt index', () => {
+test('rename, delete, and re-upload after delete', () => {
   const srv = server();
   upload(srv, 's1', 'a');
   srv.call({ action: 'ws_dot_save', record: record('s1', [paper('a')]) });
   assert.equal(srv.call({ action: 'ws_dot_rename', sid: 's1', title: 'Tên mới', time: 5000 }).time, 5000);
-  const dir = srv.root.live('dot-cham-chung');
-  dir.files.find(f => f.name === 'ds-dot.json').setContent('{broken');
   assert.equal(srv.call({ action: 'ws_dot_list' }).sessions[0].title, 'Tên mới');
 
   assert.equal(srv.call({ action: 'ws_dot_delete', sid: 's1' }).ok, true);
   assert.equal(srv.call({ action: 'ws_dot_list' }).sessions.length, 0);
   assert.equal(srv.call({ action: 'ws_dot_load', sid: 's1' }).ok, false);
-  // The trashed folder must not be reused.
+  assert.deepEqual(srv.images('s1'), []);
+  // A deleted session starts from scratch: its images are gone too.
   const request = { action: 'ws_dot_save', record: record('s1', [paper('a')], 6000) };
   assert.deepEqual(srv.call(request).missing, ['a']);
 });
@@ -248,9 +295,9 @@ function page(srv, { account = 'gv', transport } = {}) {
     return html.slice(a, b);
   };
   vm.runInContext([
-    between('// Đợt chấm đã lưu trên Drive', 'function scheduleSessionSave(){'),
+    between('// Đợt chấm đã lưu trên đám mây', 'function scheduleSessionSave(){'),
     between('async function listSessions(){', 'async function renderSessions(){'),
-    between('// Xóa trên Drive trước', 'async function deleteSession(id){'),
+    between('// Xóa trên đám mây trước', 'async function deleteSession(id){'),
     'globalThis.api={CLOUD,pushSession,pullSession,ensureLocal,knownSessions,refreshCloudList,removeSession,changedElsewhere};'
   ].join('\n'), context);
   return { ...context.api, context, stores, calls, toasts };
@@ -302,7 +349,7 @@ test('saving again uploads no images; only newer copies are downloaded', async (
   assert.ok(!second.calls.includes('ws_dot_image_get'), 'unchanged images are reused');
 });
 
-test('a stale computer cannot overwrite Drive', async () => {
+test('a stale computer cannot overwrite the shared copy', async () => {
   const srv = server();
   const first = page(srv), stale = page(srv);
   first.stores.sessions.set('s1', localSession('s1', [1], 2000));
@@ -365,4 +412,59 @@ test('a colleague on another account sees, opens and keeps saving a shared sessi
   assert.deepEqual(await statuses(owner), ['remoteNewer']);
   assert.equal((await owner.ensureLocal('s1')).title, 'Chấm tiếp');
   assert.equal((await owner.knownSessions())[0].remote.owner, 'GV gv');
+});
+
+test('without Supabase settings every session call explains what to configure', () => {
+  const srv = server();
+  delete srv.props.SUPABASE_SERVICE_KEY;
+  for (const action of ['ws_dot_list', 'ws_dot_load', 'ws_dot_delete']) {
+    const result = srv.call({ action, sid: 's1' });
+    assert.equal(result.ok, false);
+    assert.match(result.error, /SUPABASE_SERVICE_KEY/);
+  }
+  srv.props.SUPABASE_SERVICE_KEY = SERVICE_KEY;
+  srv.props.SUPABASE_URL = 'http://not-https.example';
+  assert.match(srv.call({ action: 'ws_dot_list' }).error, /SUPABASE_URL/);
+  assert.equal(srv.supabase.requests.length, 0);
+});
+
+test('a Supabase outage is reported, never as a saved session', () => {
+  const srv = server();
+  upload(srv, 's1', 'a');
+  srv.supabase.state.failWith = 500;
+  const result = srv.call({ action: 'ws_dot_save', record: record('s1', [paper('a')]) });
+  assert.equal(result.ok, false);
+  assert.match(result.error, /Supabase trả lỗi 500/);
+  srv.supabase.state.failWith = 0;
+  assert.equal(srv.call({ action: 'ws_dot_list' }).sessions.length, 0);
+});
+
+test('the secret key is sent only to Supabase, as apikey (and as Bearer only for legacy JWT keys)', () => {
+  const srv = server();
+  const result = srv.call({ action: 'ws_dot_list' });
+  assert.ok(!JSON.stringify(result).includes(SERVICE_KEY));
+  assert.ok(srv.supabase.requests.every(r => r.headers.Authorization === undefined));
+  srv.props.SUPABASE_SERVICE_KEY = srv.supabase.state.key = 'eyJlegacy';
+  assert.equal(srv.call({ action: 'ws_dot_list' }).ok, true);
+  assert.equal(srv.supabase.requests.at(-1).headers.Authorization, 'Bearer eyJlegacy');
+});
+
+test('kiemTraSupabase checks both the table and the image bucket', () => {
+  const srv = server();
+  srv.context.kiemTraSupabase();
+  assert.equal(srv.logs.length, 2);
+  assert.match(srv.logs[0], /dot_cham: OK/);
+  assert.match(srv.logs[1], /dot-cham: OK/);
+});
+
+test('a deleted session removes its row and every image; other sessions are untouched', () => {
+  const srv = server();
+  for (const sid of ['s1', 's2']) {
+    upload(srv, sid, 'a');
+    srv.call({ action: 'ws_dot_save', record: record(sid, [paper('a')]) });
+  }
+  assert.equal(srv.call({ action: 'ws_dot_delete', sid: 's1' }).ok, true);
+  assert.deepEqual(srv.images('s1'), []);
+  assert.deepEqual(srv.images('s2'), ['a.jpg']);
+  assert.deepEqual([...srv.supabase.rows.keys()], ['s2']);
 });

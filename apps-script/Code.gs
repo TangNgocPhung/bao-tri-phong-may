@@ -10,6 +10,9 @@
  *
  * Mỗi lần sửa code phải Triển khai → Quản lý bản triển khai → Phiên bản mới.
  *
+ * Đợt chấm trắc nghiệm đã lưu nằm trên Supabase: làm theo supabase/HUONG-DAN.md (tạo bảng, thêm
+ * SUPABASE_URL và SUPABASE_SERVICE_KEY trong Script properties, chạy kiemTraSupabase để thử).
+ *
  * Mật khẩu trong sheet có thể để chữ thường, hoặc dạng "sha256:<mã băm>" (tạo bằng hàm bamMatKhau).
  * Nên chỉ chia sẻ Sheet cho người quản lý vì trang "GiaoVien" chứa mật khẩu.
  */
@@ -404,46 +407,51 @@ function docAnhCham_(req) {
   return { ok: true, data: Utilities.base64Encode(file.getBlob().getBytes()) };
 }
 
-// ===== Đợt chấm đã lưu =====
-// DÙNG CHUNG cho mọi giáo viên đã đăng nhập: thư mục dot-cham-chung/ nằm ngay trong thư mục gốc dữ liệu chấm,
-// gồm ds-dot.json (danh sách) và dot-cham-chung/<mã đợt>/ có dot.json + ảnh bài làm <khóa ảnh>.jpg.
-// Khóa ảnh là <mã bài> hoặc <mã bài>_<phiên bản> (khi ảnh bị xoay).
+// ===== Đợt chấm đã lưu (Supabase) =====
+// DÙNG CHUNG cho mọi giáo viên đã đăng nhập. Dữ liệu nằm trên Supabase (cài đặt: supabase/HUONG-DAN.md):
+//  - bảng dot_cham: mỗi dòng một đợt (thông tin tóm tắt + record = toàn bộ dữ liệu đợt dạng JSON);
+//  - kho ảnh dot-cham: ảnh bài làm <mã đợt>/<khóa ảnh>.jpg. Khóa ảnh là <mã bài> hoặc <mã bài>_<phiên bản> (khi ảnh bị xoay).
+// Trình duyệt chỉ nói chuyện với Apps Script; khóa bí mật Supabase nằm trong Script properties
+// (SUPABASE_URL, SUPABASE_SERVICE_KEY), không bao giờ gửi ra trình duyệt.
 // Ai cũng xem, mở và lưu tiếp được; đợt ghi nhớ người lưu đầu tiên (user/owner), chỉ người đó hoặc
-// quản trị viên mới được đổi tên hoặc xóa. ws_save chỉ dọn ảnh nằm ngay trong thư mục riêng của từng giáo viên.
+// quản trị viên mới được đổi tên hoặc xóa. ws_save chỉ dọn ảnh nằm trong thư mục riêng của từng giáo viên.
 
-var THU_MUC_DOT = "dot-cham-chung";
-var TEP_DS_DOT = "ds-dot.json";
+var BANG_DOT = "dot_cham";
+var KHO_ANH_DOT = "dot-cham";
+var COT_TOM_TAT = "id,title,class_name,elective_class,time_ms,paper_count,reviewed,bytes,owner,owner_name,editor_name";
 var SO_ANH_CHEP_MOI_LAN = 20; // chép nhiều đợt nhỏ để mỗi yêu cầu không chạy quá lâu
 var HET_PHIEN = "Phiên đăng nhập đã hết hạn, hãy đăng nhập lại.";
+var CHUA_CAU_HINH = "Chưa cấu hình Supabase cho Apps Script (thêm SUPABASE_URL và SUPABASE_SERVICE_KEY trong Script properties, xem supabase/HUONG-DAN.md).";
 
-// DriveApp vẫn trả về mục đã bỏ vào thùng rác khi tìm theo tên, nên phải lọc ra.
-function conSong_(iterator) {
-  var items = [];
-  while (iterator.hasNext()) {
-    var item = iterator.next();
-    if (!item.isTrashed()) items.push(item);
+function cauHinhSupabase_() {
+  var props = PropertiesService.getScriptProperties();
+  var url = String(props.getProperty("SUPABASE_URL") || "").trim().replace(/\/+$/, "");
+  var key = String(props.getProperty("SUPABASE_SERVICE_KEY") || "").trim();
+  if (!/^https:\/\/[^\/\s]+$/.test(url) || !key) throw new Error(CHUA_CAU_HINH);
+  return { url: url, key: key };
+}
+
+// Gọi API Supabase (REST hoặc Storage). opts: json | bytes+type, headers, allow (mã lỗi được chấp nhận).
+function guiSupabase_(method, duongDan, opts) {
+  opts = opts || {};
+  var cfg = cauHinhSupabase_();
+  var headers = { apikey: cfg.key };
+  // Khóa kiểu cũ (service_role) là JWT nên gửi thêm Authorization; khóa secret mới chỉ cần apikey.
+  if (/^eyJ/.test(cfg.key)) headers.Authorization = "Bearer " + cfg.key;
+  Object.keys(opts.headers || {}).forEach(function (name) { headers[name] = opts.headers[name]; });
+  var options = { method: method, headers: headers, muteHttpExceptions: true };
+  if (opts.json !== undefined) {
+    options.contentType = "application/json";
+    options.payload = JSON.stringify(opts.json);
+  } else if (opts.bytes) {
+    options.contentType = opts.type;
+    options.payload = opts.bytes;
   }
-  return items;
-}
-
-// Chỉ gọi ngoài khoaDanhSach_: lần đầu tạo thư mục cần khóa để hai yêu cầu cùng lúc không tạo trùng.
-function thuMucDot_() {
-  var parent = thuMucGocCham_();
-  var find = function () { return conSong_(parent.getFoldersByName(THU_MUC_DOT))[0]; };
-  return find() || khoaDanhSach_(function () { return find() || parent.createFolder(THU_MUC_DOT); });
-}
-
-function thuMucMotDot_(root, id, tao) {
-  return conSong_(root.getFoldersByName(id))[0] || (tao ? root.createFolder(id) : null);
-}
-
-function tepTrong_(folder, name) {
-  return conSong_(folder.getFilesByName(name))[0] || null;
-}
-
-function ghiTep_(folder, name, text) {
-  var file = tepTrong_(folder, name);
-  if (file) file.setContent(text); else folder.createFile(name, text, "application/json");
+  var res = UrlFetchApp.fetch(cfg.url + duongDan, options);
+  var code = res.getResponseCode();
+  if (code >= 200 && code < 300) return res;
+  if ((opts.allow || []).indexOf(code) >= 0) return res;
+  throw new Error("Supabase trả lỗi " + code + ": " + String(res.getContentText()).slice(0, 200));
 }
 
 function tomTatDot_(rec) {
@@ -456,7 +464,15 @@ function tomTatDot_(rec) {
   };
 }
 
-// Người lưu đợt đầu tiên và quản trị viên được sửa tên / xóa; đợt cũ chưa ghi người lưu thì ai cũng sửa được.
+function tuHangDot_(row) {
+  return {
+    id: row.id, title: row.title, className: row.class_name, electiveClass: row.elective_class,
+    time: Number(row.time_ms), count: Number(row.paper_count), reviewed: Number(row.reviewed), bytes: Number(row.bytes),
+    user: row.owner, owner: row.owner_name, editor: row.editor_name
+  };
+}
+
+// Người lưu đợt đầu tiên và quản trị viên được sửa tên / xóa; đợt chưa ghi người lưu thì ai cũng sửa được.
 function duocSuaDot_(user, entry) {
   return !!user.admin || !entry || !entry.user || entry.user === user.taiKhoan;
 }
@@ -469,29 +485,81 @@ function khongDuocSua_(entry, viec) {
   return { ok: false, error: "Đợt chấm này do " + (entry.owner || entry.user) + " lưu, chỉ người đó hoặc quản trị viên được " + viec + "." };
 }
 
-// Đọc danh sách đợt; tệp danh sách hỏng hoặc mất thì dựng lại từ từng thư mục.
-function docDsDot_(root) {
-  var file = tepTrong_(root, TEP_DS_DOT);
-  if (file) {
-    try {
-      var saved = JSON.parse(file.getBlob().getDataAsString("UTF-8"));
-      if (saved && saved.sessions) return saved.sessions;
-    } catch (err) { console.warn("Danh sách đợt chấm bị hỏng, đang dựng lại: " + err.message); }
-  }
+// Tóm tắt mọi đợt: { mã: tóm tắt }.
+function docDsDot_() {
+  var res = guiSupabase_("get", "/rest/v1/" + BANG_DOT + "?select=" + COT_TOM_TAT + "&order=time_ms.desc&limit=1000");
   var sessions = {};
-  conSong_(root.getFolders()).forEach(function (folder) {
-    var dot = tepTrong_(folder, "dot.json");
-    if (!dot) return;
-    try {
-      var rec = JSON.parse(dot.getBlob().getDataAsString("UTF-8"));
-      sessions[rec.id] = tomTatDot_(rec);
-    } catch (err) { console.warn("Bỏ qua đợt chấm hỏng: " + err.message); }
-  });
+  JSON.parse(res.getContentText()).forEach(function (row) { sessions[row.id] = tuHangDot_(row); });
   return sessions;
 }
 
-function ghiDsDot_(root, sessions) {
-  ghiTep_(root, TEP_DS_DOT, JSON.stringify({ sessions: sessions }));
+// Một đợt: tóm tắt, kèm record (chuỗi JSON) khi lay = true. Không có thì trả null.
+function docMotDot_(sid, lay) {
+  var res = guiSupabase_("get", "/rest/v1/" + BANG_DOT + "?id=eq." + encodeURIComponent(sid) +
+    "&select=" + COT_TOM_TAT + (lay ? ",record" : ""));
+  var row = JSON.parse(res.getContentText())[0];
+  if (!row) return null;
+  var entry = tuHangDot_(row);
+  if (lay) entry.record = row.record;
+  return entry;
+}
+
+function ghiDot_(rec) {
+  var tom = tomTatDot_(rec);
+  guiSupabase_("post", "/rest/v1/" + BANG_DOT + "?on_conflict=id", {
+    json: [{
+      id: rec.id, title: tom.title, class_name: tom.className, elective_class: tom.electiveClass,
+      time_ms: tom.time, paper_count: tom.count, reviewed: tom.reviewed, bytes: tom.bytes,
+      owner: tom.user, owner_name: tom.owner, editor_name: tom.editor, record: JSON.stringify(rec)
+    }],
+    headers: { Prefer: "resolution=merge-duplicates,return=minimal" }
+  });
+}
+
+function duongAnhDot_(sid, ten) {
+  return encodeURIComponent(sid) + "/" + encodeURIComponent(ten);
+}
+
+// Tên các ảnh (<khóa>.jpg) của một đợt.
+function tenAnhDot_(sid) {
+  var res = guiSupabase_("post", "/storage/v1/object/list/" + KHO_ANH_DOT, { json: { prefix: sid, limit: 1000, offset: 0 } });
+  var names = {};
+  JSON.parse(res.getContentText()).forEach(function (item) { if (item && item.name) names[item.name] = true; });
+  return names;
+}
+
+function docAnhSupabase_(sid, ten) {
+  var res = guiSupabase_("get", "/storage/v1/object/" + KHO_ANH_DOT + "/" + duongAnhDot_(sid, ten), { allow: [400, 404] });
+  return res.getResponseCode() === 200 ? res.getContent() : null;
+}
+
+function ghiAnhSupabase_(sid, ten, bytes) {
+  guiSupabase_("post", "/storage/v1/object/" + KHO_ANH_DOT + "/" + duongAnhDot_(sid, ten),
+    { bytes: bytes, type: "image/jpeg", headers: { "x-upsert": "true" } });
+}
+
+// Chép ảnh giữa hai đợt ngay trên Supabase; false nếu ảnh nguồn không còn.
+function chepAnhSupabase_(tuSid, denSid, ten) {
+  var res = guiSupabase_("post", "/storage/v1/object/copy", {
+    json: { bucketId: KHO_ANH_DOT, sourceKey: tuSid + "/" + ten, destinationKey: denSid + "/" + ten },
+    allow: [400, 404]
+  });
+  return res.getResponseCode() === 200;
+}
+
+function xoaAnhSupabase_(sid, tenAnhs) {
+  if (!tenAnhs.length) return;
+  guiSupabase_("delete", "/storage/v1/object/" + KHO_ANH_DOT, {
+    json: { prefixes: tenAnhs.map(function (ten) { return sid + "/" + ten; }) }
+  });
+}
+
+// Kiểm tra kết nối: chạy trong trình soạn thảo Apps Script rồi xem Execution log.
+function kiemTraSupabase() {
+  var sessions = docDsDot_();
+  Logger.log("Bảng " + BANG_DOT + ": OK, đang có " + Object.keys(sessions).length + " đợt chấm.");
+  tenAnhDot_("kiem-tra");
+  Logger.log("Kho ảnh " + KHO_ANH_DOT + ": OK.");
 }
 
 function khoaDanhSach_(run) {
@@ -507,7 +575,7 @@ function khoaAnhBai_(paper) {
 function dsDot_(req) {
   var user = nguoiDung_(req.token);
   if (!user) return { ok: false, error: HET_PHIEN, expired: true };
-  var sessions = docDsDot_(thuMucDot_());
+  var sessions = docDsDot_();
   return {
     ok: true,
     sessions: Object.keys(sessions).map(function (id) {
@@ -519,7 +587,7 @@ function dsDot_(req) {
   };
 }
 
-// Chỉ ghi đợt chấm vào danh sách khi đã đủ ảnh. Ảnh còn thiếu được chép từ đợt khác (req.from)
+// Chỉ ghi đợt chấm khi đã đủ ảnh. Ảnh còn thiếu được chép từ đợt khác (req.from)
 // hoặc từ phiên đang mở (req.ws); ảnh không chép được thì trả về trong "missing" để trình duyệt tải lên.
 function luuDot_(req) {
   var user = nguoiDung_(req.token);
@@ -531,14 +599,10 @@ function luuDot_(req) {
       !rec.papers.length || rec.papers.length > 200 ||
       !rec.papers.every(function (p) { return p && idAnhHopLe_(p.id) && idAnhHopLe_(khoaAnhBai_(p)); })) return invalid;
 
-  var root = thuMucDot_();
-  var old = docDsDot_(root)[rec.id];
+  var old = docMotDot_(rec.id, false);
   if (old && old.time > rec.time) return { ok: true, done: false, stale: true };
 
-  var folder = thuMucMotDot_(root, rec.id, true);
-  var have = {};
-  conSong_(folder.getFiles()).forEach(function (file) { have[file.getName()] = true; });
-
+  var have = tenAnhDot_(rec.id);
   var teacher = null, sources = null, missing = [], remaining = 0, copied = 0;
   var fromWorkspace = {};
   (Array.isArray(req.ws) ? req.ws : []).forEach(function (id) { fromWorkspace[id] = true; });
@@ -548,37 +612,34 @@ function luuDot_(req) {
     if (copied >= SO_ANH_CHEP_MOI_LAN) { remaining += 1; return; } // để lần gọi sau
     if (!sources) {
       sources = (Array.isArray(req.from) ? req.from : []).filter(idAnhHopLe_).slice(0, 20)
-        .map(function (id) { return thuMucMotDot_(root, id, false); }).filter(Boolean);
+        .map(function (id) { return { id: id, names: tenAnhDot_(id) }; });
     }
-    var source = null;
-    for (var i = 0; i < sources.length && !source; i += 1) source = tepTrong_(sources[i], name);
-    if (!source && fromWorkspace[paper.id]) {
+    var done = false;
+    for (var i = 0; i < sources.length && !done; i += 1) {
+      if (sources[i].names[name]) done = chepAnhSupabase_(sources[i].id, rec.id, name);
+    }
+    if (!done && fromWorkspace[paper.id]) {
       teacher = teacher || thuMucCham_(user);
-      source = tepTrong_(teacher, paper.id + ".jpg");
+      var file = timFile_(teacher, paper.id + ".jpg");
+      if (file) { ghiAnhSupabase_(rec.id, name, file.getBlob().getBytes()); done = true; }
     }
-    if (!source) { missing.push(key); return; }
-    source.makeCopy(name, folder);
+    if (!done) { missing.push(key); return; }
     have[name] = true;
     copied += 1;
   });
   if (missing.length || remaining) return { ok: true, done: false, missing: missing, remaining: remaining };
 
   return khoaDanhSach_(function () {
-    var sessions = docDsDot_(root);
-    var current = sessions[rec.id];
+    var current = docMotDot_(rec.id, false);
     if (current && current.time > rec.time) return { ok: true, done: false, stale: true };
     // Người lưu đầu tiên vẫn là chủ đợt; người lưu sau chỉ được ghi là người sửa gần nhất.
     rec.user = (current && current.user) || user.taiKhoan;
     rec.owner = (current && current.owner) || tenNguoiDung_(user);
     rec.editor = tenNguoiDung_(user);
-    ghiTep_(folder, "dot.json", JSON.stringify(rec));
+    ghiDot_(rec);
     var keep = {};
     rec.papers.forEach(function (paper) { keep[khoaAnhBai_(paper) + ".jpg"] = true; });
-    conSong_(folder.getFiles()).forEach(function (file) {
-      if (/\.jpg$/.test(file.getName()) && !keep[file.getName()]) file.setTrashed(true);
-    });
-    sessions[rec.id] = tomTatDot_(rec);
-    ghiDsDot_(root, sessions);
+    xoaAnhSupabase_(rec.id, Object.keys(have).filter(function (name) { return /\.jpg$/.test(name) && !keep[name]; }));
     return { ok: true, done: true };
   });
 }
@@ -587,10 +648,9 @@ function taiDot_(req) {
   var user = nguoiDung_(req.token);
   if (!user) return { ok: false, error: HET_PHIEN, expired: true };
   if (!idAnhHopLe_(req.sid)) return { ok: false, error: "Mã đợt chấm không hợp lệ." };
-  var folder = thuMucMotDot_(thuMucDot_(), req.sid, false);
-  var file = folder && tepTrong_(folder, "dot.json");
-  if (!file) return { ok: false, error: "Không tìm thấy đợt chấm trên Drive (có thể đã bị xóa)." };
-  return { ok: true, record: file.getBlob().getDataAsString("UTF-8") };
+  var entry = docMotDot_(req.sid, true);
+  if (!entry) return { ok: false, error: "Không tìm thấy đợt chấm (có thể đã bị xóa)." };
+  return { ok: true, record: entry.record };
 }
 
 function luuAnhDot_(req) {
@@ -605,9 +665,7 @@ function luuAnhDot_(req) {
   if (bytes.length < 3 || (bytes[0] & 255) !== 255 || (bytes[1] & 255) !== 216 || (bytes[2] & 255) !== 255) {
     return { ok: false, error: "Ảnh phải là JPEG." };
   }
-  var folder = thuMucMotDot_(thuMucDot_(), req.sid, true);
-  var name = req.key + ".jpg";
-  if (!tepTrong_(folder, name)) folder.createFile(Utilities.newBlob(bytes, "image/jpeg", name));
+  ghiAnhSupabase_(req.sid, req.key + ".jpg", bytes);
   return { ok: true };
 }
 
@@ -615,10 +673,9 @@ function docAnhDot_(req) {
   var user = nguoiDung_(req.token);
   if (!user) return { ok: false, error: HET_PHIEN, expired: true };
   if (!idAnhHopLe_(req.sid) || !idAnhHopLe_(req.key)) return { ok: false, error: "Mã ảnh không hợp lệ." };
-  var folder = thuMucMotDot_(thuMucDot_(), req.sid, false);
-  var file = folder && tepTrong_(folder, req.key + ".jpg");
-  if (!file) return { ok: false, error: "Không tìm thấy ảnh." };
-  return { ok: true, data: Utilities.base64Encode(file.getBlob().getBytes()) };
+  var bytes = docAnhSupabase_(req.sid, req.key + ".jpg");
+  if (!bytes) return { ok: false, error: "Không tìm thấy ảnh." };
+  return { ok: true, data: Utilities.base64Encode(bytes) };
 }
 
 function doiTenDot_(req) {
@@ -626,35 +683,29 @@ function doiTenDot_(req) {
   if (!user) return { ok: false, error: HET_PHIEN, expired: true };
   var title = String(req.title || "").trim().slice(0, 200);
   if (!idAnhHopLe_(req.sid) || !title || !(Number(req.time) > 0)) return { ok: false, error: "Tên đợt chấm không hợp lệ." };
-  var root = thuMucDot_();
   return khoaDanhSach_(function () {
-    var sessions = docDsDot_(root);
-    var folder = thuMucMotDot_(root, req.sid, false);
-    var file = folder && tepTrong_(folder, "dot.json");
-    if (!file || !sessions[req.sid]) return { ok: false, error: "Không tìm thấy đợt chấm trên Drive (có thể đã bị xóa)." };
-    if (!duocSuaDot_(user, sessions[req.sid])) return khongDuocSua_(sessions[req.sid], "đổi tên");
-    var rec = JSON.parse(file.getBlob().getDataAsString("UTF-8"));
+    var entry = docMotDot_(req.sid, true);
+    if (!entry) return { ok: false, error: "Không tìm thấy đợt chấm (có thể đã bị xóa)." };
+    if (!duocSuaDot_(user, entry)) return khongDuocSua_(entry, "đổi tên");
+    var rec = JSON.parse(entry.record);
     rec.title = title;
     rec.time = Math.max(Number(req.time), Number(rec.time) + 1);
-    file.setContent(JSON.stringify(rec));
-    sessions[req.sid] = tomTatDot_(rec);
-    ghiDsDot_(root, sessions);
+    ghiDot_(rec);
     return { ok: true, time: rec.time };
   });
 }
 
-// Xóa = bỏ vào thùng rác Drive (còn khôi phục được trong 30 ngày).
+// Xóa hẳn đợt chấm và ảnh khỏi Supabase (không có thùng rác).
 function xoaDot_(req) {
   var user = nguoiDung_(req.token);
   if (!user) return { ok: false, error: HET_PHIEN, expired: true };
   if (!idAnhHopLe_(req.sid)) return { ok: false, error: "Mã đợt chấm không hợp lệ." };
-  var root = thuMucDot_();
   return khoaDanhSach_(function () {
-    var sessions = docDsDot_(root);
-    if (!duocSuaDot_(user, sessions[req.sid])) return khongDuocSua_(sessions[req.sid], "xóa");
-    conSong_(root.getFoldersByName(req.sid)).forEach(function (folder) { folder.setTrashed(true); });
-    delete sessions[req.sid];
-    ghiDsDot_(root, sessions);
+    var entry = docMotDot_(req.sid, false);
+    if (!duocSuaDot_(user, entry)) return khongDuocSua_(entry, "xóa");
+    // Xóa dòng trước: nếu dừng giữa chừng chỉ còn ảnh mồ côi chứ không có đợt chấm thiếu ảnh.
+    guiSupabase_("delete", "/rest/v1/" + BANG_DOT + "?id=eq." + encodeURIComponent(req.sid));
+    xoaAnhSupabase_(req.sid, Object.keys(tenAnhDot_(req.sid)));
     return { ok: true };
   });
 }
