@@ -835,13 +835,22 @@ async function pushSession(id,from=[],onStep){
     if(r.stale)throw Error('Máy chủ đang có bản mới hơn của đợt này (có thể vừa lưu từ máy khác). Hãy bấm Mở để tải bản đó.');
     if(r.done){await markSynced(id,rec.time);return true;}
     onStep?.('Đang chép ảnh trên đám mây…',null);
-    for(let i=0;i<r.missing.length;i++){
-      const key=r.missing[i];
-      if(sent.has(key)||!blobs.has(key))throw Error('Máy chủ không nhận được ảnh bài làm. Hãy thử lại.');
-      onStep?.('Đang tải ảnh lên đám mây '+(i+1)+'/'+r.missing.length,(i/r.missing.length)*100);
-      await dotCall({action:'ws_dot_image',sid:id,key,data:await blobBase64(blobs.get(key))});
-      sent.add(key);
-    }
+    // Tải ảnh song song (4 luồng) thay vì lần lượt từng ảnh: mỗi ảnh là một lượt gọi Apps Script riêng nên nhanh hơn nhiều.
+    const queue=[...r.missing],total=queue.length;
+    if(queue.some(key=>sent.has(key)||!blobs.has(key)))throw Error('Máy chủ không nhận được ảnh bài làm. Hãy thử lại.');
+    let uploaded=0;
+    const worker=async()=>{
+      while(queue.length){
+        const key=queue.shift();
+        try{await dotCall({action:'ws_dot_image',sid:id,key,data:await blobBase64(blobs.get(key))});}
+        catch(error){queue.length=0;throw error;}
+        sent.add(key);uploaded++;
+        onStep?.('Đang tải ảnh lên đám mây '+uploaded+'/'+total,(uploaded/total)*100);
+      }
+    };
+    onStep?.('Đang tải ảnh lên đám mây 0/'+total,0);
+    const failed=(await Promise.allSettled(Array.from({length:Math.min(4,total)},worker))).find(x=>x.status==='rejected');
+    if(failed)throw failed.reason;
   }
   throw Error('Chưa lưu xong đợt chấm lên đám mây. Hãy thử lại.');
 }
