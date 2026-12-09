@@ -63,6 +63,12 @@ function fakeSupabase() {
       return reply(200, [...objects.keys()].filter(k => k.startsWith(json.prefix + '/'))
         .map(k => ({ name: k.slice(json.prefix.length + 1) })));
     }
+    if (p === '/storage/v1/object/sign/dot-cham' && method === 'POST') {
+      assert.ok(json.expiresIn > 0 && json.expiresIn <= 3600);
+      return reply(200, json.paths.map(k => objects.has(k)
+        ? { path: k, signedURL: '/object/sign/dot-cham/' + k + '?token=t', error: null }
+        : { path: k, signedURL: null, error: 'Either the object does not exist or you do not have access to it' }));
+    }
     if (p === '/storage/v1/object/copy' && method === 'POST') {
       if (!objects.has(json.sourceKey)) return reply(404, { error: 'not_found' });
       if (objects.has(json.destinationKey)) return reply(409, { error: 'Duplicate' });
@@ -256,10 +262,19 @@ test('every button on the grading page is still wired to the script', () => {
 
 // ----- Browser side, talking to the real Apps Script code above -----
 
-function page(srv, { account = 'gv', transport } = {}) {
+// Stands in for the browser's fetch of a signed Supabase link.
+const signedFetch = (srv, log = []) => async url => {
+  log.push(url);
+  const u = new URL(url), prefix = '/storage/v1/object/sign/dot-cham/', p = decodeURIComponent(u.pathname);
+  assert.equal(u.origin, 'https://test.supabase.co');
+  const body = p.startsWith(prefix) && u.searchParams.get('token') === 't' ? srv.supabase.objects.get(p.slice(prefix.length)) : null;
+  return { ok: !!body, status: body ? 200 : 400, arrayBuffer: async () => body ? Uint8Array.from(body).buffer : new ArrayBuffer(0) };
+};
+
+function page(srv, { account = 'gv', transport, fetch } = {}) {
   const stores = { files: new Map(), sessions: new Map() };
   const calls = [], toasts = [];
-  const context = vm.createContext({ console, Blob, atob, Uint8Array, Map, Set, Promise, Date, JSON,
+  const context = vm.createContext({ console, Blob, atob, Uint8Array, Map, Set, Promise, Date, JSON, ...(fetch ? { fetch } : {}),
     FileReader: class {
       readAsDataURL(blob) {
         blob.arrayBuffer().then(buffer => {
@@ -347,6 +362,50 @@ test('saving again uploads no images; only newer copies are downloaded', async (
   assert.deepEqual(await statuses(second), ['remoteNewer']);
   assert.equal((await second.ensureLocal('s1')).title, 'Đã sửa');
   assert.ok(!second.calls.includes('ws_dot_image_get'), 'unchanged images are reused');
+});
+
+test('opening a session downloads images straight from signed links, without one Apps Script call per image', async () => {
+  const srv = server();
+  const first = page(srv), links = [];
+  first.stores.sessions.set('s1', localSession('s1', [1, 2, 3]));
+  await first.pushSession('s1');
+  const loaded = srv.call({ action: 'ws_dot_load', sid: 's1' });
+  assert.deepEqual(Object.keys(loaded.urls).sort(), ['p1', 'p2', 'p3']);
+  assert.ok(!JSON.stringify(loaded).includes(SERVICE_KEY));
+
+  const second = page(srv, { fetch: signedFetch(srv, links) });
+  await second.refreshCloudList();
+  const pulled = await second.ensureLocal('s1');
+  assert.equal(links.length, 3);
+  assert.ok(!second.calls.includes('ws_dot_image_get'));
+  assert.deepEqual(Buffer.from(await pulled.papers[1].blob.arrayBuffer()), jpeg(2));
+  assert.equal(pulled.papers[1].blob.type, 'image/jpeg');
+});
+
+test('if a signed link fails, the remaining images come through Apps Script', async () => {
+  const srv = server();
+  const first = page(srv);
+  first.stores.sessions.set('s1', localSession('s1', [1, 2, 3]));
+  await first.pushSession('s1');
+  let tries = 0;
+  const broken = async () => { tries++; return { ok: false, status: 403, arrayBuffer: async () => new ArrayBuffer(0) }; };
+  const second = page(srv, { fetch: broken });
+  await second.refreshCloudList();
+  const pulled = await second.ensureLocal('s1');
+  assert.ok(tries >= 1 && tries <= 3);
+  assert.equal(second.calls.filter(c => c === 'ws_dot_image_get').length, 3);
+  assert.deepEqual(Buffer.from(await pulled.papers[2].blob.arrayBuffer()), jpeg(3));
+});
+
+test('a session still loads when Supabase cannot sign links', () => {
+  const srv = server();
+  upload(srv, 's1', 'a');
+  srv.call({ action: 'ws_dot_save', record: record('s1', [paper('a')]) });
+  const fetch = srv.context.UrlFetchApp.fetch;
+  srv.context.UrlFetchApp.fetch = (url, o) => /\/object\/sign\//.test(url) ? { getResponseCode: () => 500, getContentText: () => 'down' } : fetch(url, o);
+  const loaded = srv.call({ action: 'ws_dot_load', sid: 's1' });
+  assert.equal(loaded.ok, true);
+  assert.equal(loaded.urls, undefined);
 });
 
 test('a stale computer cannot overwrite the shared copy', async () => {

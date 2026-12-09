@@ -700,7 +700,29 @@ function taiDot_(req) {
   if (!idAnhHopLe_(req.sid)) return { ok: false, error: "Mã đợt chấm không hợp lệ." };
   var entry = docMotDot_(req.sid, true);
   if (!entry) return { ok: false, error: "Không tìm thấy đợt chấm (có thể đã bị xóa)." };
-  return { ok: true, record: entry.record };
+  var out = { ok: true, record: entry.record };
+  // Kèm link tải ảnh ký tạm thời (một lượt gọi cho cả đợt) để trình duyệt tải thẳng từ Supabase,
+  // khỏi phải gọi Apps Script cho từng ảnh. Không ký được thì trình duyệt tải qua ws_dot_image_get như cũ.
+  try { out.urls = kyLinkAnhDot_(req.sid, JSON.parse(entry.record).papers || []); } catch (err) {}
+  return out;
+}
+
+var HAN_LINK_ANH_DOT = 15 * 60; // giây
+
+// { khóa ảnh: link tải ký sẵn } cho các ảnh của một đợt.
+function kyLinkAnhDot_(sid, papers) {
+  var keys = papers.map(khoaAnhBai_).filter(idAnhHopLe_);
+  if (!keys.length) return {};
+  var res = guiSupabase_("post", "/storage/v1/object/sign/" + KHO_ANH_DOT, {
+    json: { expiresIn: HAN_LINK_ANH_DOT, paths: keys.map(function (key) { return sid + "/" + key + ".jpg"; }) }
+  });
+  var base = cauHinhSupabase_().url + "/storage/v1", urls = {};
+  JSON.parse(res.getContentText()).forEach(function (item, i) {
+    var link = item && !item.error && item.signedURL;
+    if (!link) return;
+    urls[keys[i]] = /^https:\/\//.test(link) ? link : base + (link.charAt(0) === "/" ? "" : "/") + link;
+  });
+  return urls;
 }
 
 function luuAnhDot_(req) {

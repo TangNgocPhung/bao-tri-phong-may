@@ -862,19 +862,27 @@ function pushInBackground(id){
 async function pullSession(id){
   progress('Đang tải đợt chấm từ đám mây','Đang đọc dữ liệu…',2);
   try{
-    const rec=JSON.parse((await dotCall({action:'ws_dot_load',sid:id})).record),local=await getSession(id);
+    const loaded=await dotCall({action:'ws_dot_load',sid:id}),rec=JSON.parse(loaded.record),local=await getSession(id);
     const have=new Map((local?.papers||[]).map(p=>[imageKey(p),p.blob])),queue=[...rec.papers.keys()],papers=[];
-    let done=0;
+    // Máy chủ mới gửi kèm link ký sẵn: tải ảnh thẳng từ kho ảnh (nhanh hơn nhiều so với gọi Apps Script từng ảnh).
+    // Link nào tải không được thì lấy ảnh qua Apps Script như cũ, và các ảnh còn lại cũng đi đường đó.
+    const urls=loaded.urls||{};
+    let direct=typeof fetch==='function'&&Object.keys(urls).length>0,done=0;
+    const viaLink=async key=>{
+      if(!direct||!urls[key])return null;
+      try{const r=await fetch(urls[key]);if(!r.ok)throw Error(r.status);const b=await r.arrayBuffer();if(!b.byteLength)throw Error('empty');return new Blob([b],{type:'image/jpeg'});}
+      catch{direct=false;return null;}
+    };
     const worker=async()=>{
       while(queue.length){
         const i=queue.shift(),p=rec.papers[i],key=imageKey(p);
-        try{papers[i]={...p,blob:have.get(key)||base64Blob((await dotCall({action:'ws_dot_image_get',sid:id,key})).data)};}
+        try{papers[i]={...p,blob:have.get(key)||await viaLink(key)||base64Blob((await dotCall({action:'ws_dot_image_get',sid:id,key})).data)};}
         catch(error){queue.length=0;throw error;}
         done++;
         progress('Đang tải đợt chấm từ đám mây',rec.title+' · ảnh '+done+'/'+rec.papers.length,(done/rec.papers.length)*100);
       }
     };
-    const failed=(await Promise.allSettled([worker(),worker(),worker(),worker()])).find(r=>r.status==='rejected');
+    const failed=(await Promise.allSettled(Array.from({length:direct?8:4},worker))).find(r=>r.status==='rejected');
     if(failed)throw failed.reason;
     const copy={...rec,user:window.gradingAccount,papers};
     await savedOp('readwrite',s=>s.put(copy,id),'sessions');
@@ -937,7 +945,10 @@ async function openSession(id){
   await saveOpenSession();
   $('sessions-dialog').close();
   const rec=await ensureLocal(id),papers=[];
-  try{for(let i=0;i<rec.papers.length;i++){progress('Đang mở đợt chấm',rec.title+' · bài '+(i+1)+'/'+rec.papers.length,(i/rec.papers.length)*100);const {blob,...p}=rec.papers[i],url=URL.createObjectURL(blob);try{const img=await loadImage(url),c=canvas(img.width,img.height);c.getContext('2d').drawImage(img,0,0);papers.push({...p,canvas:c});}finally{URL.revokeObjectURL(url);}await pause();}}finally{endProgress();}
+  // Giải mã 4 ảnh cùng lúc; thứ tự bài vẫn giữ nguyên.
+  const queue=[...rec.papers.keys()];let opened=0;
+  const decode=async()=>{while(queue.length){const i=queue.shift(),{blob,...p}=rec.papers[i],url=URL.createObjectURL(blob);try{const img=await loadImage(url),c=canvas(img.width,img.height);c.getContext('2d').drawImage(img,0,0);papers[i]={...p,canvas:c};}catch(error){queue.length=0;throw error;}finally{URL.revokeObjectURL(url);}opened++;progress('Đang mở đợt chấm',rec.title+' · bài '+opened+'/'+rec.papers.length,(opened/rec.papers.length)*100);await pause();}};
+  try{progress('Đang mở đợt chấm',rec.title+' · bài 0/'+rec.papers.length,0);const failed=(await Promise.allSettled(Array.from({length:Math.min(4,rec.papers.length)},decode))).find(r=>r.status==='rejected');if(failed)throw failed.reason;}finally{endProgress();}
   restoreKeySets(rec.keySets);if(rec.keys?.length){state.keys=new Map(rec.keys);if(rec.keyFile)$('key-filename').textContent=rec.keyFile;}
   state.papers=papers;state.sessionId=id;state.loadedAt=Date.now();state.demo=false;state.active=null;
   $('exam-name').value=rec.title;$('class-name').value=rec.className||'';$('elective-class').value=rec.electiveClass||'';
