@@ -919,7 +919,7 @@ const needsUpload=r=>r.status==='localOnly'||r.status==='localNewer'||r.status==
 const canEditRow=r=>!r.remote||r.remote.canEdit!==false;
 const ownerNote=r=>{const c=r.remote;if(!c?.owner)return '';return ' · GV '+esc(c.owner)+(c.editor&&c.editor!==c.owner?' (sửa gần nhất: '+esc(c.editor)+')':'');};
 function scheduleSessionSave(){clearTimeout(sessionTimer);sessionTimer=setTimeout(()=>saveSession().catch(()=>{}),2500);}
-async function saveSession(manual){if(!window.gradingAccount||state.demo||!state.papers.length||(state.busy&&!manual))return null;let skipped=0;const id=state.sessionId||=crypto.randomUUID(),papers=[];for(const p of state.papers){try{await ensurePaperImage(p);}catch{skipped++;continue;}if(!p.canvas){skipped++;continue;}const blob=await paperBlob(p),copy={...p,blob};delete copy.canvas;delete copy._blob;delete copy._blobFor;papers.push(copy);}const rec={id,user:window.gradingAccount,title:$('exam-name').value.trim()||'Đợt chấm',className:$('class-name').value.trim(),electiveClass:$('elective-class').value.trim(),keySets:keySetsData(),keys:[...state.keys],keyFile:$('key-filename').textContent,time:Date.now(),reviewed:state.papers.filter(p=>p.reviewed).length,bytes:papers.reduce((n,x)=>n+x.blob.size,0),papers};try{await savedOp('readwrite',st=>st.put(rec,id),'sessions');sessionWarned=false;state.loadedAt=rec.time;if(!manual&&!skipped)pushInBackground(id);}catch(error){if(manual){throw Error('Không lưu được đợt chấm vào trình duyệt: '+(error?.message||error)+'. Hãy xuất Excel bảng điểm.');}if(!sessionWarned){sessionWarned=true;toast('Không lưu được đợt chấm (hết dung lượng hoặc đang ở chế độ ẩn danh). Hãy xuất Excel bảng điểm.',true);}}return{saved:papers.length,skipped,id};}
+async function saveSession(manual){if(!window.gradingAccount||state.demo||!state.papers.length||(state.busy&&!manual))return null;let skipped=0;const id=state.sessionId||=crypto.randomUUID(),papers=[];for(const p of state.papers){try{await ensurePaperImage(p);}catch{skipped++;continue;}if(!p.canvas){skipped++;continue;}const blob=await paperBlob(p),copy={...p,blob};delete copy.canvas;delete copy._blob;delete copy._blobFor;papers.push(copy);}const rec={id,user:window.gradingAccount,title:$('exam-name').value.trim()||'Đợt chấm',className:$('class-name').value.trim(),electiveClass:$('elective-class').value.trim(),keySets:keySetsData(),keys:[...state.keys],keyFile:$('key-filename').textContent,template:state.template,time:Date.now(),reviewed:state.papers.filter(p=>p.reviewed).length,bytes:papers.reduce((n,x)=>n+x.blob.size,0),papers};try{await savedOp('readwrite',st=>st.put(rec,id),'sessions');sessionWarned=false;state.loadedAt=rec.time;if(!manual&&!skipped)pushInBackground(id);}catch(error){if(manual){throw Error('Không lưu được đợt chấm vào trình duyệt: '+(error?.message||error)+'. Hãy xuất Excel bảng điểm.');}if(!sessionWarned){sessionWarned=true;toast('Không lưu được đợt chấm (hết dung lượng hoặc đang ở chế độ ẩn danh). Hãy xuất Excel bảng điểm.',true);}}return{saved:papers.length,skipped,id};}
 async function saveOpenSession(){if(!changedElsewhere(state.sessionId))await saveSession();else if(!confirm('Đợt đang mở vừa được lưu từ máy khác. Tiếp tục sẽ giữ bản trên đám mây và bỏ các thay đổi trên màn hình này. Tiếp tục?'))throw Error('Đã dừng, chưa thay đổi gì.');}
 async function listSessions(){const all=await savedOp('readonly',st=>st.getAll(),'sessions');return all.filter(r=>sameUser(r.user)).sort((a,b)=>b.time-a.time);}
 async function renderSessions(){
@@ -941,6 +941,8 @@ async function renderSessions(){
   await draw();
   try{const e=await navigator.storage?.estimate?.();$('sessions-usage').textContent=e?.quota?'Trình duyệt đã dùng '+(e.usage/1048576).toFixed(0)+' MB / '+(e.quota/1048576).toFixed(0)+' MB cho trang này.':'';}catch{}
 }
+// Vị trí ô tô được tính theo mẫu phiếu: mở đợt trên máy khác (điện thoại) phải dùng đúng mẫu đã chấm, nếu không vòng nhận dạng bị lệch.
+function useSessionTemplate(t){if(!t)return false;try{t=validateTemplate(upgradeTemplate(JSON.parse(JSON.stringify(t))));}catch{return false;}if(JSON.stringify(t)===JSON.stringify(state.template))return false;state.template=t;state.background=drawBlank(t);return true;}
 async function openSession(id){
   await saveOpenSession();
   $('sessions-dialog').close();
@@ -949,10 +951,11 @@ async function openSession(id){
   const queue=[...rec.papers.keys()];let opened=0;
   const decode=async()=>{while(queue.length){const i=queue.shift(),{blob,...p}=rec.papers[i],url=URL.createObjectURL(blob);try{const img=await loadImage(url),c=canvas(img.width,img.height);c.getContext('2d').drawImage(img,0,0);papers[i]={...p,canvas:c};}catch(error){queue.length=0;throw error;}finally{URL.revokeObjectURL(url);}opened++;progress('Đang mở đợt chấm',rec.title+' · bài '+opened+'/'+rec.papers.length,(opened/rec.papers.length)*100);await pause();}};
   try{progress('Đang mở đợt chấm',rec.title+' · bài 0/'+rec.papers.length,0);const failed=(await Promise.allSettled(Array.from({length:Math.min(4,rec.papers.length)},decode))).find(r=>r.status==='rejected');if(failed)throw failed.reason;}finally{endProgress();}
+  const templateChanged=useSessionTemplate(rec.template);
   restoreKeySets(rec.keySets);if(rec.keys?.length){state.keys=new Map(rec.keys);if(rec.keyFile)$('key-filename').textContent=rec.keyFile;}
   state.papers=papers;state.sessionId=id;state.loadedAt=Date.now();state.demo=false;state.active=null;
   $('exam-name').value=rec.title;$('class-name').value=rec.className||'';$('elective-class').value=rec.electiveClass||'';
-  updateState();showView('results');toast('Đã mở lại đợt chấm "'+rec.title+'".');
+  updateState();showView('results');toast('Đã mở lại đợt chấm "'+rec.title+'".'+(templateChanged?' Đã chuyển sang mẫu phiếu của đợt này: '+(state.template.name||'mẫu riêng')+'.':''));
 }
 async function renameSession(id){
   const local=await getSession(id),remote=cloudEntry(id),remoteNewer=!!remote&&(!local||remote.time>local.time);

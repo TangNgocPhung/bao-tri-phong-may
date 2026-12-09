@@ -342,6 +342,35 @@ test('a session saved on one computer opens with the same images on another', as
   assert.deepEqual(await statuses(second), ['synced']);
 });
 
+test('the answer-sheet template travels with the session, so another computer draws the bubbles in the same places', async () => {
+  const srv = server();
+  const first = page(srv), second = page(srv);
+  const template = { version: 1, name: 'Phiếu TNTL 2025', width: 1000, height: 1414, radius: 9, grids: [{ id: 'g1', x1: 100, y1: 200, x2: 300, y2: 400 }] };
+  first.stores.sessions.set('s1', { ...localSession('s1', [1, 2]), template });
+  await first.pushSession('s1');
+  await second.refreshCloudList();
+  const pulled = await second.ensureLocal('s1');
+  assert.deepEqual(JSON.parse(JSON.stringify(pulled.template)), template);
+});
+
+test('opening a session switches to the template it was graded with', async () => {
+  const a = html.indexOf('function useSessionTemplate('), b = html.indexOf('async function openSession(', a);
+  assert.ok(a >= 0 && b > a, 'missing useSessionTemplate');
+  const phone = { version: 1, name: 'Mẫu cũ trên điện thoại', width: 1000, height: 1414, radius: 9, grids: [{ id: 'g1', x1: 90, y1: 230, x2: 290, y2: 430 }] };
+  const graded = { ...phone, name: 'Phiếu TNTL 2025', grids: [{ id: 'g1', x1: 100, y1: 200, x2: 300, y2: 400 }] };
+  const context = vm.createContext({ JSON, state: { template: phone, background: 'old' },
+    validateTemplate: t => { if (!t || t.version !== 1) throw Error('bad'); return t; }, upgradeTemplate: t => t, drawBlank: t => 'blank:' + t.name });
+  vm.runInContext(html.slice(a, b) + 'globalThis.useSessionTemplate=useSessionTemplate;', context);
+  assert.equal(context.useSessionTemplate(undefined), false, 'old sessions without a template keep the current one');
+  assert.equal(context.useSessionTemplate({ version: 99 }), false, 'an invalid template is ignored');
+  assert.equal(context.state.template, phone);
+  assert.equal(context.useSessionTemplate(graded), true);
+  assert.deepEqual(JSON.parse(JSON.stringify(context.state.template)), graded);
+  assert.equal(context.state.background, 'blank:Phiếu TNTL 2025');
+  assert.equal(context.useSessionTemplate(graded), false, 'same template: nothing changes');
+  assert.ok(html.includes("keyFile:$('key-filename').textContent,template:state.template,"), 'saveSession stores the template');
+});
+
 test('saving again uploads no images; only newer copies are downloaded', async () => {
   const srv = server();
   const first = page(srv), second = page(srv);
