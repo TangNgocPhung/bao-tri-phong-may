@@ -224,6 +224,42 @@ test('a missing printed square is not replaced by the neighbouring square 35 uni
   for (const e of found.slice(4)) assert.ok(Math.hypot(e.x - e.rx, e.y - e.ry) < 2, `square ${e.rx},${e.ry} matched to the wrong blob`);
 });
 
+test('grey, speckled scanned squares are still found by trying a higher threshold', () => {
+  // Real scans (10_TC2 trang 6, 7, 24…) print the black squares as a grey halftone around luminance 110:
+  // at the old fixed threshold 120 they broke into specks and the page was mapped onto the wrong squares.
+  const ctx = loadRecognitionContext(extractModuleSource(baseHtml));
+  const markers = vm.runInContext('BUILTIN_MARKERS', ctx);
+  const squares = vm.runInContext('BUILTIN_SQUARES', ctx);
+  const img = makeImage(1000, 1414, [250, 250, 250]);
+  drawRect(img, 100, 480, 900, 1300, [205, 205, 205]); // light shading of the answer area, as on the printed sheet
+  const speckled = (cx, cy, half) => {
+    for (let y = Math.round(cy - half); y <= Math.round(cy + half); y++)
+      for (let x = Math.round(cx - half); x <= Math.round(cx + half); x++)
+        setPixel(img, x, y, (x + y) % 2 ? [90, 90, 90] : [140, 140, 140]);
+  };
+  for (const [x, y] of markers) speckled(x, y, 12);
+  for (const [x, y] of squares) speckled(x, y, 7);
+  const canvas = { width: img.width, height: img.height, getContext: () => ({ getImageData: () => img }) };
+  const found = ctx.detectMarkers(canvas, markers);
+  assert.ok(found, 'the four corner squares must be found');
+  found.slice(0, 4).forEach((e, i) => assert.ok(Math.hypot(e.x - markers[i][0], e.y - markers[i][1]) < 2, `corner ${i} found at ${e.x},${e.y}`));
+  assert.ok(found.length - 4 >= squares.length * .5, 'most inner squares are matched too');
+});
+
+test('a corner rebuilt outside the image means a wrong square was picked: no page map instead of a wrong one', () => {
+  const ctx = loadRecognitionContext(extractModuleSource(baseHtml));
+  const markers = vm.runInContext('BUILTIN_MARKERS', ctx);
+  const img = makeImage(1000, 1414, [250, 250, 250]);
+  const block = (cx, cy, half) => drawRect(img, cx - half, cy - half, cx + half, cy + half, [30, 30, 30]);
+  // Both left corner squares lost; the big square half-way down the left edge is the nearest one to the top-left corner.
+  block(markers[1][0], markers[1][1], 12);
+  block(markers[2][0], markers[2][1], 12);
+  block(61.5, 443.5, 12);
+  block(936.5, 443, 12);
+  const canvas = { width: img.width, height: img.height, getContext: () => ({ getImageData: () => img }) };
+  assert.equal(ctx.detectMarkers(canvas, markers), null);
+});
+
 test('papers recognised or saved by an older version re-detect their page squares', () => {
   const ctx = loadRecognitionContext(extractModuleSource(baseHtml));
   const calls = [];
