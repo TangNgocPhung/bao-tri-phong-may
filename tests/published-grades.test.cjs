@@ -57,7 +57,7 @@ function publish(context, score = 9.5) {
 test('grading page and Apps Script syntax are valid', () => {
   new vm.Script(backend);
   const script = [...html.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script>/g)]
-    .map(m => m[1]).find(s => s.includes('async function publishResults()'));
+    .map(m => m[1]).find(s => s.includes('async function publishResults(opts={})'));
   const checked = spawnSync(process.execPath, ['--check', '--input-type=module'], { input: script, encoding: 'utf8' });
   assert.equal(checked.status, 0, checked.stderr);
 });
@@ -159,7 +159,7 @@ function teacherPage(response) {
   context.endProgress = () => { context.state.busy = false; };
   const clockStart = html.indexOf('function publicationTime(');
   vm.runInContext(html.slice(clockStart, html.indexOf('async function requireLogin()', clockStart)), context);
-  const start = html.indexOf('async function publishResults(){');
+  const start = html.indexOf('async function publishResults(opts={}){');
   vm.runInContext(html.slice(start, html.indexOf('async function unpublishResults()', start)), context);
   return { context, elements, calls, notifications };
 }
