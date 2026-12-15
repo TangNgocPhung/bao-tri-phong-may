@@ -538,9 +538,10 @@ async function requireLogin() {
   lookupForm.addEventListener('submit', async event => {
     event.preventDefault();
     const btn = document.getElementById('lookup-submit');
-    btn.disabled = true; lookupMsg.textContent = ''; lookupOut.innerHTML = '';
+    btn.disabled = true; lookupMsg.textContent = 'Đang tra cứu…'; lookupOut.innerHTML = '';
     try {
       const r = await send({action: 'tra_cuu', ten: document.getElementById('lookup-name').value.trim(), lop: document.getElementById('lookup-class').value.trim()});
+      lookupMsg.textContent = '';
       if (!r.ok) { lookupMsg.textContent = r.error || 'Không tra cứu được.'; return; }
       if (!r.results.length) { lookupMsg.textContent = 'Chưa tìm thấy điểm. Kiểm tra lại họ tên hoặc hỏi giáo viên đã công bố điểm chưa.'; return; }
       lookupOut.innerHTML = r.results.slice().sort((a,b)=>(Date.parse(b.at)||0)-(Date.parse(a.at)||0)).map(x => {

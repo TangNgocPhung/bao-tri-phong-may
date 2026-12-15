@@ -28,9 +28,19 @@ function file(name, exams, updated = newAt) {
     getBlob() { return { getDataAsString: () => this.text }; },
     setContent(text) { if (!this.ignoreWrites) this.text = text; this.updated = new Date(); } };
 }
-function server(files = []) {
-  const folder = { getFiles: () => iterator(files),
-    getFilesByName: name => iterator(files.filter(f => f.name === name)),
+function memoryCache() {
+  const store = new Map();
+  return { store,
+    get: key => store.has(key) ? store.get(key) : null,
+    getAll: keys => Object.fromEntries(keys.filter(k => store.has(k)).map(k => [k, store.get(k)])),
+    put: (key, value) => { store.set(key, value); },
+    putAll: values => { for (const [k, v] of Object.entries(values)) store.set(k, v); } };
+}
+function server(files = [], { cache = null } = {}) {
+  const calls = { getFiles: 0, searchFiles: 0, getFilesByName: 0 };
+  const folder = { getFiles: () => { calls.getFiles++; return iterator(files); },
+    searchFiles: () => { calls.searchFiles++; return iterator(files.filter(f => f.name.includes('congbo-'))); },
+    getFilesByName: name => { calls.getFilesByName++; return iterator(files.filter(f => f.name === name)); },
     createFile(name, text) {
       const created = file(name, {});
       created.text = text;
@@ -38,15 +48,24 @@ function server(files = []) {
       return created;
     } };
   let revision = 0;
-  const context = vm.createContext({ console,
+  const props = new Map();
+  const globals = { console,
     LockService: { getScriptLock: () => ({ waitLock() {}, releaseLock() {} }) },
-    Utilities: { getUuid: () => 'revision-' + ++revision } });
+    Utilities: { getUuid: () => 'revision-' + ++revision,
+      DigestAlgorithm: { MD5: 'md5' }, Charset: { UTF_8: 'utf8' },
+      computeDigest: (alg, text) => [...require('node:crypto').createHash(alg).update(text).digest()].map(b => b > 127 ? b - 256 : b) } };
+  if (cache) {
+    globals.CacheService = { getScriptCache: () => cache };
+    globals.PropertiesService = { getScriptProperties: () => ({
+      getProperty: k => props.has(k) ? props.get(k) : null, setProperty: (k, v) => { props.set(k, v); } }) };
+  }
+  const context = vm.createContext(globals);
   vm.runInContext(backend, context);
   context.nguoiDung_ = () => ({ taiKhoan: 'teacher', hoTen: 'Tăng Ngọc Phụng' });
   context.goc_ = () => folder;
   const deletedImages = [];
   context.xoaAnhCongBo_ = records => deletedImages.push(...records);
-  return { context, files, deletedImages };
+  return { context, files, deletedImages, calls };
 }
 function publish(context, score = 9.5) {
   const r = record(score);
@@ -210,4 +229,52 @@ test('student cards show the newest score first, with teacher and Vietnam update
   assert.match(output.innerHTML, /&lt;GV mới&gt;/);
   assert.match(output.innerHTML, /Cập nhật:.*16:30/);
   assert.equal(elements['lookup-submit'].disabled, false);
+});
+
+test('lookup asks Drive only for published-score files, never lists every image', () => {
+  const images = Array.from({ length: 50 }, (_, i) => file('pub-' + i + '.jpg', {}));
+  const { context, calls } = server([...images, file('congbo-teacher.json', { [exam]: snapshot(oldAt) })]);
+  assert.equal(context.traCuuDiem_(lookup).results[0].score, 8);
+  assert.equal(calls.getFiles, 0);
+  assert.equal(calls.searchFiles, 1);
+});
+
+test('repeated lookups are served from cache, and publishing/unpublishing refreshes it', () => {
+  const cache = memoryCache();
+  const { context, calls } = server([file('congbo-teacher.json', { [exam]: snapshot(oldAt) })], { cache });
+  assert.equal(context.traCuuDiem_(lookup).results[0].score, 8);
+  const driveCalls = calls.searchFiles + calls.getFilesByName;
+  assert.equal(context.traCuuDiem_(lookup).results[0].score, 8);
+  assert.equal(calls.searchFiles + calls.getFilesByName, driveCalls, 'second lookup must not touch Drive');
+  publish(context);
+  assert.equal(context.traCuuDiem_(lookup).results[0].score, 9.5);
+  context.goCongBo_({ token: 'test', exam });
+  assert.equal(context.traCuuDiem_(lookup).results.length, 0);
+});
+
+test('a newly publishing teacher appears in cached lookups at once', () => {
+  const cache = memoryCache();
+  const { context } = server([file('congbo-other.json', { 'Bài khác': snapshot(oldAt) })], { cache });
+  assert.equal(context.traCuuDiem_(lookup).results.length, 1);
+  publish(context);
+  assert.equal(context.traCuuDiem_(lookup).results.length, 2);
+});
+
+test('large published data is split into cache parts under the per-value limit and read back whole', () => {
+  const cache = memoryCache();
+  const records = Array.from({ length: 400 }, (_, i) => ({ ...record(8), name: 'Học Sinh Thứ ' + i }));
+  records.push(record(8));
+  const { context } = server([file('congbo-teacher.json', { [exam]: { at: oldAt, teacher: 'GV', records } })], { cache });
+  assert.equal(context.traCuuDiem_(lookup).results[0].score, 8);
+  for (const v of cache.store.values()) assert.ok(Buffer.byteLength(v, 'utf8') < 100 * 1024);
+  assert.ok([...cache.store.keys()].length > 3);
+  assert.equal(context.traCuuDiem_(lookup).results[0].score, 8);
+});
+
+test('a broken cache part falls back to Drive instead of failing', () => {
+  const cache = memoryCache();
+  const { context } = server([file('congbo-teacher.json', { [exam]: snapshot(oldAt) })], { cache });
+  context.traCuuDiem_(lookup);
+  for (const k of cache.store.keys()) if (k.endsWith('_0')) cache.store.set(k, '{broken');
+  assert.equal(context.traCuuDiem_(lookup).results[0].score, 8);
 });

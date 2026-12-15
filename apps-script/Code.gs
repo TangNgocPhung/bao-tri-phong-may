@@ -787,8 +787,7 @@ function xoaDot_(req) {
 // Lưu tên, lớp, SBD, mã đề, điểm, đáp án từng câu và ảnh bài làm đã chấm (pub-<mã>.jpg, mã ngẫu nhiên khó đoán).
 
 function goc_() {
-  thuMucCham_({ taiKhoan: "_" }); // đảm bảo thư mục gốc đã tạo
-  return DriveApp.getFolderById(PropertiesService.getScriptProperties().getProperty("THU_MUC_CHAM_BAI"));
+  return thuMucGocCham_(); // tự tạo thư mục gốc nếu chưa có
 }
 
 function tenCongBo_(user) {
@@ -854,6 +853,8 @@ function ghiCongBo_(user, mutate) {
       }
     });
   } finally {
+    // Dữ liệu công bố có thể đã đổi (kể cả khi lỗi giữa chừng): bỏ bộ nhớ đệm tra cứu cũ.
+    lamMoiBoNhoTraCuu_();
     lock.releaseLock();
   }
 }
@@ -972,23 +973,93 @@ function chuanTen_(text) {
     .toLowerCase().replace(/[^a-z0-9 ]/g, " ").replace(/\s+/g, " ").trim();
 }
 
+// ===== Bộ nhớ đệm cho tra cứu =====
+// Mỗi lần tra cứu mà phải đọc lại Drive thì rất chậm. Dữ liệu công bố của từng giáo viên được giữ
+// trong CacheService (tối đa 6 giờ), khoá theo một "phiên bản" lưu ở ScriptProperties. Mỗi lần công bố
+// hoặc gỡ công bố, phiên bản đổi nên học sinh không bao giờ thấy điểm cũ. Nếu bộ nhớ đệm lỗi hay
+// dữ liệu quá lớn thì vẫn đọc thẳng từ Drive như trước.
+var TRA_CUU_CACHE_TTL = 6 * 60 * 60;
+var TRA_CUU_CACHE_PHAN = 30000; // ký tự mỗi phần: dưới giới hạn 100KB/giá trị kể cả chữ có dấu
+
+function boNhoTraCuu_() {
+  try {
+    return { cache: CacheService.getScriptCache(),
+      ver: PropertiesService.getScriptProperties().getProperty("CONG_BO_VER") || "0" };
+  } catch (err) { return null; }
+}
+
+function lamMoiBoNhoTraCuu_() {
+  try { PropertiesService.getScriptProperties().setProperty("CONG_BO_VER", Utilities.getUuid()); }
+  catch (err) { console.warn("Không làm mới được bộ nhớ đệm tra cứu: " + err.message); }
+}
+
+function khoaBoNho_(bn, name) {
+  var hash = Utilities.computeDigest(Utilities.DigestAlgorithm.MD5, bn.ver + "|" + name, Utilities.Charset.UTF_8);
+  return "tc_" + hash.map(function (b) { return ("0" + (b & 0xff).toString(16)).slice(-2); }).join("");
+}
+
+function docBoNho_(bn, key) {
+  try {
+    var n = Number(bn.cache.get(key));
+    if (!(n > 0)) return null;
+    var keys = [];
+    for (var i = 0; i < n; i += 1) keys.push(key + "_" + i);
+    var got = bn.cache.getAll(keys), text = "";
+    for (var j = 0; j < n; j += 1) {
+      if (typeof got[keys[j]] !== "string") return null;
+      text += got[keys[j]];
+    }
+    return JSON.parse(text);
+  } catch (err) { return null; }
+}
+
+function ghiBoNho_(bn, key, value) {
+  try {
+    var text = JSON.stringify(value), parts = {}, n = Math.max(1, Math.ceil(text.length / TRA_CUU_CACHE_PHAN));
+    for (var i = 0; i < n; i += 1) parts[key + "_" + i] = text.slice(i * TRA_CUU_CACHE_PHAN, (i + 1) * TRA_CUU_CACHE_PHAN);
+    bn.cache.putAll(parts, TRA_CUU_CACHE_TTL);
+    bn.cache.put(key, String(n), TRA_CUU_CACHE_TTL); // ghi sau cùng: chỉ dùng khi đủ mọi phần
+  } catch (err) { console.warn("Không lưu được bộ nhớ đệm tra cứu: " + err.message); }
+}
+
+// Chỉ hỏi Drive các tệp congbo-*.json, không duyệt hàng nghìn ảnh bài làm cùng thư mục.
+function tenCacTepCongBo_(root) {
+  var it = root.searchFiles("title contains 'congbo-' and trashed = false"), names = {};
+  while (it.hasNext()) {
+    var name = it.next().getName();
+    if (/^congbo-.*\.json$/.test(name)) names[name] = true;
+  }
+  return Object.keys(names).sort();
+}
+
+function duLieuTraCuu_() {
+  var bn = boNhoTraCuu_(), root = null;
+  var getRoot = function () { return root || (root = goc_()); };
+  var listKey = bn && khoaBoNho_(bn, "#ds");
+  var names = bn && docBoNho_(bn, listKey);
+  if (!Array.isArray(names)) {
+    names = tenCacTepCongBo_(getRoot());
+    if (bn) ghiBoNho_(bn, listKey, names);
+  }
+  return names.map(function (name) {
+    var key = bn && khoaBoNho_(bn, name);
+    var data = bn && docBoNho_(bn, key);
+    if (!data || !data.exams) {
+      data = gopBanCongBo_(tepCongBo_(getRoot(), name));
+      if (bn) ghiBoNho_(bn, key, data);
+    }
+    return data;
+  });
+}
+
 function traCuuDiem_(req) {
   var q = chuanTen_(String(req.ten || "").slice(0, 80));
   var tokens = q ? q.split(" ") : [];
   if (q.length < 5 || tokens.length < 2) return { ok: false, error: "Hãy nhập họ và tên đầy đủ (ít nhất 2 từ) và lớp." };
   var lop = chuanTen_(req.lop).replace(/ /g, "");
   if (!lop) return { ok: false, error: "Hãy nhập lớp của em." };
-  var found = [], groups = Object.create(null);
-  var files = goc_().getFiles();
-  while (files.hasNext()) {
-    var file = files.next();
-    var name = file.getName();
-    if (!/^congbo-.*\.json$/.test(name)) continue;
-    if (!groups[name]) groups[name] = [];
-    groups[name].push(file);
-  }
-  Object.keys(groups).forEach(function (name) {
-    var data = gopBanCongBo_(groups[name]);
+  var found = [];
+  duLieuTraCuu_().forEach(function (data) {
     Object.keys(data.exams || {}).forEach(function (exam) {
       data.exams[exam].records.forEach(function (r) {
         var n = " " + chuanTen_(r.name) + " ";
